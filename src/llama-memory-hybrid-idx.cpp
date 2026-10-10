@@ -82,7 +82,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                // TASKS #158: a unified cache keeps every conversation in one stream, and the QSA selection maps a
+                // stream's cells by position (set_input_qsa) - so one ubatch carries one conversation
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, unified ? 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -403,6 +405,17 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
         const auto & cells = mem->get_mem_idx()->get_cells(seq_of_stream);
 
+        // TASKS #158: a unified cache holds every conversation in this one stream, so the map below takes only the
+        // cells of this stream's conversation; init_batch puts one conversation in a ubatch, which every row must share
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const int64_t i = s*n_tps + ii;
+            bool in_seq = false;
+            for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
+                in_seq = in_seq || ubatch->seq_id[i][k] == seq_of_stream;
+            }
+            GGML_ASSERT(in_seq && "qsa: one ubatch stream mixes conversations - the selection map needs one");
+        }
+
         int32_t * cur_cell_blk  = dst_cell_blk ? dst_cell_blk + s*n_kv : nullptr;
         int32_t * cur_blk_cells = dst_blk_cells + s*(r*n_blocks);
         int32_t * cur_cells_x   = dst_cells_x ? dst_cells_x + s*(r*n_blocks) : nullptr;
@@ -421,7 +434,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         bool oor = false;
 
         for (int64_t j = 0; j < n_kv; ++j) {
-            if (cells.is_empty(j)) {
+            if (cells.is_empty(j) || !cells.seq_has(j, seq_of_stream)) {
                 continue;
             }
 
