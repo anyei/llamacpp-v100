@@ -142,6 +142,7 @@ enum llm_type {
     LLM_TYPE_235B_A22B,
     LLM_TYPE_300B_A47B, // Ernie MoE big
     LLM_TYPE_310B_A15B, // /MiMo-V2-Flash
+    LLM_TYPE_320B_A18B, // GLM-5.3-Flash
     LLM_TYPE_355B_A32B, // GLM-4.5
     LLM_TYPE_397B_A17B, // Qwen3.5
     LLM_TYPE_685B_A37B, // DeepSeek V3.2
@@ -494,6 +495,9 @@ struct llama_layer {
     struct ggml_tensor * indexer_comp_wkv   = nullptr;
     struct ggml_tensor * indexer_comp_wgate = nullptr;
     struct ggml_tensor * indexer_comp_ape   = nullptr;
+    // GLM-5.3-Flash k-pool indexer (TASKS #164)
+    struct ggml_tensor * indexer_kpool_gate = nullptr;
+    struct ggml_tensor * indexer_kpool_ape  = nullptr;
     struct ggml_tensor * indexer_comp_norm  = nullptr;
 
     // cogvlm
@@ -520,6 +524,13 @@ struct llama_layer {
     struct ggml_tensor * ssm_g_a    = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_o_norm = nullptr;
+    // TASKS #164 L7.4a: ssm_f_a | ssm_g_a | ssm_beta stacked into one [n_embd, 2*head_dim + n_head] tensor at load (decode
+    // runs one GEMV for the three gate projections; rows are the same dot products, so the result is bit-identical)
+    struct ggml_tensor * ssm_fgb    = nullptr;
+
+    // TASKS #164 L7.5b: when attn_q | attn_k | attn_v were loaded back to back in one buffer, a tensor that aliases the
+    // three (no copy); decode runs one GEMV over it and views the slices (same rows, same kernel -> bit-identical)
+    struct ggml_tensor * wqkv_alias = nullptr;
 
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
@@ -757,6 +768,14 @@ struct llama_model {
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;
     virtual bool load_tensors(llama_model_loader & ml) = 0; // returns false if cancelled by progress_callback
+    // TASKS #164 S7.1: GGML_CUDA_REGISTER_HOST - page-lock host-resident weight buffers for DMA uploads
+    void pin_host_weight_buffers();
+
+    // TASKS #164 L7.4a: build the stacked KDA gate projections (ssm_fgb) after the weights are loaded
+    void merge_kda_gate_projections();
+
+    // TASKS #164 L7.5b: alias the adjacent attn_q | attn_k | attn_v of the KDA layers (wqkv_alias) after the weights are loaded
+    void alias_kda_qkv_projections();
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
@@ -780,6 +799,13 @@ struct llama_model_base : public llama_model {
     llama_model * model;
     llama_model_loader * ml = nullptr;
     const LLM_TN tn;
+
+    // helper: tensor flags for a file that holds the trunk, the NextN layers, or both (TASKS #164, upstream #30097)
+    struct nextn_flags_t {
+        int trunk; // TENSOR_NOT_REQUIRED when the file holds only the NextN layers
+        int mtp;   // TENSOR_NOT_REQUIRED when the file holds only the trunk, TENSOR_SKIP when MTP is not loaded
+    };
+    nextn_flags_t nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe = LLM_TENSOR_ATTN_NORM) const;
 
     // llama_model_loader is not yet defined at this point, so we will set it after construction
     const int TENSOR_DUPLICATED;

@@ -887,6 +887,16 @@ llama_context::llama_context(
             if (const char * e = getenv("LLAMA_MOE_CACHE_STEP_MB"))   { mp.step_mib    = std::max(1, atoi(e)); }
             if (const char * e = getenv("LLAMA_MOE_CACHE_HOT_USES"))  { mp.hot_uses    = std::max(0, atoi(e)); }
             if (const char * e = getenv("LLAMA_MOE_CACHE_STATS"))     { mp.stats_every = std::max(0, atoi(e)); }
+            // TASKS #164 S7.2 (impl doc 6.7): eviction policy, fill share of the step, routing profile
+            if (const char * e = getenv("LLAMA_MOE_CACHE_POLICY"))    { mp.policy = strcmp(e, "lfru") == 0 ? 1 : 0; }
+            if (const char * e = getenv("LLAMA_MOE_CACHE_FILL_SHARE")) {
+                const float v = (float) atof(e);
+                if (v > 0.0f && v <= 1.0f) { mp.fill_share_db = v; mp.fill_share_stock = v; }
+            }
+            if (const char * e = getenv("LLAMA_MOE_CACHE_PCIE_GBPS")) { const float v = (float) atof(e); if (v > 0.0f) { mp.pcie_gbps = v; } }
+            if (const char * e = getenv("LLAMA_MOE_CACHE_PROFILE"))   { mp.profile_path = e; }
+            if (const char * e = getenv("LLAMA_MOE_CACHE_FILL_CHUNK_KB")) { mp.fill_chunk_kib = std::max(0, atoi(e)); }
+            if (const char * e = getenv("LLAMA_MOE_CACHE_FILL_DEPTH"))    { mp.fill_depth    = std::max(0, atoi(e)); }
             moe_cache = llama_moe_cache::create(model, mp);
             if (moe_cache) {
                 // TASKS #154 item 3: the doorbell, created before the reserve so the graphs carry its ops
@@ -900,6 +910,7 @@ llama_context::llama_context(
                     if (const char * t = getenv("LLAMA_MOE_DOORBELL_SPIN_US")) { dp.spin_us     = atoi(t); }
                     moe_doorbell = llama_moe_doorbell::create(*moe_cache, model, dp);
                 }
+                moe_cache->set_doorbell_active(moe_doorbell != nullptr);
                 sched_reserve();
             }
         }
@@ -2921,6 +2932,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_DEEPSEEK4 ||
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
+        model.arch == LLM_ARCH_GLM5_NEXT || // #164: 45 layers x (KDA | DSA + k-pool) + mHC + the MoE-cache split
         model.arch == LLM_ARCH_MIMO2 ||   // #152: 48 MoE layers x SWA/global KV pattern + the MoE-cache GPU/CPU split overflow 8x
         model.arch == LLM_ARCH_DFLASH) { // DSpark drafters may reuse the deepseek4-style MLA/MoE/HC graph
         uint32_t res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());

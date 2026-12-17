@@ -579,8 +579,15 @@ static __global__ void mul_mat_vec_q(
     const float * x_scale = nullptr;
     const float * gate_scale = nullptr;
     ggml_glu_op active_glu;
+    [[maybe_unused]] bool  use_clamp = false;
+    [[maybe_unused]] float clamp_gate_min = 0.0f, clamp_gate_max = 0.0f, clamp_x_min = 0.0f, clamp_x_max = 0.0f;
 
     if constexpr (has_fusion) {
+        use_clamp      = fusion.clamp;
+        clamp_gate_min = fusion.gate_min;
+        clamp_gate_max = fusion.gate_max;
+        clamp_x_min    = fusion.x_min;
+        clamp_x_max    = fusion.x_max;
         use_gate      = fusion.gate      != nullptr;
         use_bias      = fusion.x_bias    != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr && use_gate;
@@ -713,12 +720,18 @@ static __global__ void mul_mat_vec_q(
                         result *= x_scales;
                     }
                     result += x_biases[j];
+                    if (use_clamp) {
+                        result = fminf(fmaxf(result, clamp_x_min), clamp_x_max); // == op_clamp on the up lane
+                    }
                     if (use_gate) {
                         float gate_value = tmp_gate[j][i];
                         if constexpr (type == GGML_TYPE_NVFP4) {
                             gate_value *= gate_scales;
                         }
                         gate_value += gate_biases[j];
+                        if (use_clamp) {
+                            gate_value = fminf(fmaxf(gate_value, clamp_gate_min), clamp_gate_max); // == op_clamp on the gate lane
+                        }
                         switch (active_glu) {
                             case GGML_GLU_OP_SWIGLU:
                                 result *= ggml_cuda_op_silu_single(gate_value);
@@ -741,7 +754,8 @@ static __global__ void mul_mat_vec_q(
     }
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
+        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, gate_bias, x_bias, x_scale, gate_scale, tmp_gate,
+                         use_clamp, clamp_gate_min, clamp_gate_max, clamp_x_min, clamp_x_max);
     }
     if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
@@ -1274,7 +1288,12 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(ggml_nelements(fusion->gate_scale) == (ids ? src0->ne[2] : 1));
             fusion_local.gate_scale = fusion->gate_scale->data;
         }
-        fusion_local.glu_op = fusion->glu_op;
+        fusion_local.glu_op   = fusion->glu_op;
+        fusion_local.clamp    = fusion->clamp;
+        fusion_local.gate_min = fusion->gate_min;
+        fusion_local.gate_max = fusion->gate_max;
+        fusion_local.x_min    = fusion->x_min;
+        fusion_local.x_max    = fusion->x_max;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

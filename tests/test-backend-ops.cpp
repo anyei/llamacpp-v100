@@ -3445,6 +3445,170 @@ struct test_norm_mul_add : public test_case {
         return out;
     }
 };
+// element-wise chains fused on CUDA (TASKS #164 L7.2): 0 = the hyper-connection gate (strided view -> mul by a scalar
+// tensor -> add a per-row vector -> sigmoid -> scale_bias), 1 = the KDA decay gate (add bias -> mul per-head -> scale ->
+// sigmoid -> scale), 2 = sub / mul / add with same-shape operands (the chain value as the second operand of the add)
+struct test_ew_chain : public test_case {
+    const int variant;
+    const int64_t nt;
+
+    std::string vars() override {
+        return VARS_TO_STR2(variant, nt);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "EW_CHAIN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_ew_chain(int variant = 0, int64_t nt = 3) : variant(variant), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = nullptr;
+        if (variant == 0) {
+            ggml_tensor * mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 24, nt);
+            ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+            ggml_tensor * base  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+            ggml_set_name(mixes, "mixes"); ggml_set_name(scale, "scale"); ggml_set_name(base, "base");
+            ggml_tensor * pre = ggml_view_2d(ctx, mixes, 4, nt, mixes->nb[1], 4*sizeof(float));
+            pre = ggml_mul(ctx, pre, ggml_view_1d(ctx, scale, 1, sizeof(float)));
+            pre = ggml_add(ctx, pre, ggml_view_1d(ctx, base, 4, 4*sizeof(float)));
+            pre = ggml_sigmoid(ctx, pre);
+            out = ggml_scale_bias(ctx, pre, 1.0f, 1e-6f);
+        } else if (variant == 1) {
+            ggml_tensor * g1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128*16, nt);
+            ggml_tensor * b  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128*16);
+            ggml_tensor * a  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 16, 1);
+            ggml_set_name(g1, "g1"); ggml_set_name(b, "b"); ggml_set_name(a, "a");
+            ggml_tensor * t = ggml_add(ctx, g1, b);
+            t = ggml_reshape_3d(ctx, t, 128, 16, nt);
+            t = ggml_mul(ctx, t, a);
+            t = ggml_sigmoid(ctx, ggml_scale(ctx, t, -1.0f));
+            out = ggml_scale(ctx, t, -5.0f);
+        } else {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, nt);
+            ggml_tensor * d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, nt);
+            ggml_tensor * l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, nt);
+            ggml_set_name(x, "x"); ggml_set_name(d, "d"); ggml_set_name(l, "l");
+            out = ggml_add(ctx, d, ggml_mul(ctx, ggml_sub(ctx, x, d), l));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// gate GEMV -> clamp, up GEMV -> clamp, swiglu (fused on CUDA; TASKS #164 L7.3): the swiglu-limit idiom of GLM / DeepSeek-V4
+struct test_mul_mat_clamp_glu : public test_case {
+    const ggml_type type_a;
+    const bool use_id;
+    const int64_t m;
+    const int64_t k;
+    const int n_mats;
+    const int n_used;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, use_id, m, k, n_mats, n_used);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_CLAMP_GLU";
+    }
+
+    double max_nmse_err() override {
+        return 1e-3; // the k-quant GEMV vs the CPU reference sits at ~5e-4 with or without the fusion
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_clamp_glu(ggml_type type_a = GGML_TYPE_Q8_0, bool use_id = false, int64_t m = 256, int64_t k = 512,
+            int n_mats = 16, int n_used = 8)
+        : type_a(type_a), use_id(use_id), m(m), k(k), n_mats(n_mats), n_used(n_used) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * up   = nullptr;
+        if (use_id) {
+            ggml_tensor * wg  = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+            ggml_tensor * wu  = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1);
+            ggml_set_name(wg, "wg"); ggml_set_name(wu, "wu"); ggml_set_name(ids, "ids");
+            ids = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], 0);
+            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, 1);
+            ggml_set_name(b, "b");
+            gate = ggml_mul_mat_id(ctx, wg, b, ids);
+            up   = ggml_mul_mat_id(ctx, wu, b, ids);
+        } else {
+            ggml_tensor * wg = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_tensor * wu = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+            ggml_set_name(wg, "wg"); ggml_set_name(wu, "wu"); ggml_set_name(x, "x");
+            gate = ggml_mul_mat(ctx, wg, x);
+            up   = ggml_mul_mat(ctx, wu, x);
+        }
+        // limits near one standard deviation of the dot products, so a good share of the lanes clamps
+        gate = ggml_clamp(ctx, gate, -INFINITY, 8.0f);
+        up   = ggml_clamp(ctx, up, -8.0f, 8.0f);
+        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(t->ne[0] * t->ne[1]);
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = (int32_t) (i % n_mats);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
+// RMS_NORM / NORM followed by SCALE (fused on CUDA; TASKS #164 L7.1, ported from upstream)
+struct test_norm_scale : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const bool rms;
+    const float scale;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, ne, eps, rms, scale);
+    }
+
+    test_norm_scale(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {64, 5, 4, 3},
+            float eps = 1e-6f,
+            bool rms = false,
+            float scale = 1.5f)
+        : type(type), ne(ne), eps(eps), rms(rms), scale(scale) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return rms ? "RMS_NORM_SCALE" : "NORM_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * n = rms ? ggml_rms_norm(ctx, a, eps) : ggml_norm(ctx, a, eps);
+        ggml_tensor * out = ggml_scale(ctx, n, scale);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_RMS_NORM
 struct test_rms_norm : public test_case {
     const ggml_type type;
@@ -3826,6 +3990,7 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     const int64_t n_tokens;
     const int32_t n_iter;
     const float eps;
+    const bool with_gates; // TASKS #164 L7.7a: the variant that also writes the pre / post gates
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3833,11 +3998,11 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_tokens, n_iter, eps);
+        return VARS_TO_STR4(n_tokens, n_iter, eps, with_gates);
     }
 
-    test_dsv4_hc_comb(int64_t n_tokens = 17, int32_t n_iter = 4, float eps = 1e-6f)
-        : n_tokens(n_tokens), n_iter(n_iter), eps(eps) {}
+    test_dsv4_hc_comb(int64_t n_tokens = 17, int32_t n_iter = 4, float eps = 1e-6f, bool with_gates = false)
+        : n_tokens(n_tokens), n_iter(n_iter), eps(eps), with_gates(with_gates) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * mixes = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (2 + hc)*hc, n_tokens);
@@ -3849,7 +4014,8 @@ struct test_dsv4_hc_comb : public test_dsv4_hc {
         ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (2 + hc)*hc);
         ggml_set_name(base, "base");
 
-        out = ggml_dsv4_hc_comb(ctx, mixes, scale, base, eps, n_iter);
+        out = with_gates ? ggml_dsv4_hc_comb_gates(ctx, mixes, scale, base, eps, n_iter)
+                         : ggml_dsv4_hc_comb(ctx, mixes, scale, base, eps, n_iter);
         ggml_set_name(out, "out");
         return out;
     }
@@ -8068,6 +8234,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
+    test_cases.emplace_back(new test_dsv4_hc_comb(1, 1, 1e-6f, true));
+    test_cases.emplace_back(new test_dsv4_hc_comb(17, 4, 1e-6f, true));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
 
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 1));
@@ -8717,10 +8885,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // in-place tests
     test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {64, 5, 4, 3}, false, 1e-6f, true));
 
+    for (int v : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_ew_chain(v, 1));
+        test_cases.emplace_back(new test_ew_chain(v, 7));
+    }
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_clamp_glu(t, false, 256, 512));
+        test_cases.emplace_back(new test_mul_mat_clamp_glu(t, true, 256, 512, 16, 8));
+    }
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 1.0f }) {
         for (uint32_t n : { 64, 1025 }) {
             test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
             test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
+            test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false, 1.5f));
+            test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true, 1.5f));
             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, true));
             test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
@@ -9842,6 +10020,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F16,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
+
+    // TASKS #164 L7: the GLM-5.3-Flash decode GEMV shapes (one token). Expert slot pools: 8 of N experts, n_ff 2048,
+    // n_embd 4096, in the slab's quant types; dense Q8_0 attn_q; the small BF16 / F32 projections (ssm f_a, hc_fn, gate_inp).
+    for (ggml_type t : {GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 8, false, 2048, 1, 4096)); // gate / up
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 8, false, 4096, 1, 2048)); // down
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 4096, {1, 1}, {1, 1}));   // attn_q
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 4096, {1, 1}, {1, 1}));   // shexp gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128, 1, 4096, {1, 1}, {1, 1}));    // ssm_f_a
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 8192, 1, 128, {1, 1}, {1, 1}));    // ssm_f_b
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 64, 1, 4096, {1, 1}, {1, 1}));     // ssm_beta
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 24, 1, 16384, {1, 1}, {1, 1}));     // hc_fn
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 288, 1, 4096, {1, 1}, {1, 1}));     // ffn_gate_inp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 4096, 1, 1536, {1, 1}, {1, 1}));    // indexer attn_q_b
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16416, 1, 128, {8,  1}, {4, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 1, 16416, {8,  1}, {4, 1}, {0, 1, 2, 3}, 2*16416));

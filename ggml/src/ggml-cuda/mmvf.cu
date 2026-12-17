@@ -607,6 +607,108 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
     }
 }
 
+// TASKS #164 L7.6 (design 7.4b): the float GEMV for small k. The general kernel maps one row per block and picks the
+// block size from k, so a [128 x 8192] BF16 projection launches 8,192 blocks of 64 threads that each multiply two
+// elements and run a block reduction (16.6 us, 126 GB/s on the V100). Here one WARP owns one row (32 lanes x k/32
+// elements, a warp-shuffle reduction only) and a 256-thread block covers 8 rows. Same per-element products as the
+// general kernel (float2 loads, ggml_cuda_mad); the summation order differs, so this path is not bit-exact against
+// it - it sits behind its own switch GGML_CUDA_L7_SMALLK (and off with GGML_CUDA_L7_FUSION=0), gated by the op test and decode probes. Decode shapes only:
+// one column, no ids, no fusion, one sample, k a multiple of 64 and at most GGML_CUDA_MMVF_SMALLK_MAX.
+#define GGML_CUDA_MMVF_SMALLK_MAX 512
+
+static bool ggml_cuda_mmvf_smallk_enabled() {
+    // its own switch: this path is not bit-exact, so it must not ride on the identity-gated GGML_CUDA_L7_FUSION;
+    // GGML_CUDA_L7_FUSION=0 still turns it off with the rest
+    static const bool enabled = [] {
+        const char * all = getenv("GGML_CUDA_L7_FUSION");
+        if (all != nullptr && atoi(all) == 0) {
+            return false;
+        }
+        // default OFF (opt-in): not bit-exact; 2026-10-12 gate 7 texts diverge after ~250 chars under greedy decoding
+        const char * env = getenv("GGML_CUDA_L7_SMALLK");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+template <typename T, int rows_per_block>
+static __global__ void mul_mat_vec_f_smallk(
+        const T * x_ptr, const float * y_ptr, float * dst_ptr, const int ncols2, const int nrows,
+        const int stride_row, const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y,
+        const int stride_channel_dst) {
+    constexpr int warp_size = 32;
+    const int warp = threadIdx.x / warp_size;
+    const int lane = threadIdx.x % warp_size;
+    const int row  = blockIdx.x * rows_per_block + warp;
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+
+    ggml_cuda_pdl_sync();
+    if (row >= nrows) {
+        return;
+    }
+
+    const T     * GGML_CUDA_RESTRICT x   = x_ptr + int64_t(channel_x)*stride_channel_x + int64_t(row)*stride_row;
+    const float2 * GGML_CUDA_RESTRICT y2 = (const float2 *) (y_ptr + int64_t(channel_dst)*stride_channel_y);
+    float       * GGML_CUDA_RESTRICT dst = dst_ptr + int64_t(channel_dst)*stride_channel_dst;
+
+    float sumf = 0.0f;
+    if constexpr (std::is_same_v<T, float>) {
+        const float2 * x2 = (const float2 *) x;
+#pragma unroll 4
+        for (int col2 = lane; col2 < ncols2; col2 += warp_size) {
+            const float2 tmpx = x2[col2];
+            const float2 tmpy = y2[col2];
+            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        const nv_bfloat162 * x2 = (const nv_bfloat162 *) x;
+#pragma unroll 4
+        for (int col2 = lane; col2 < ncols2; col2 += warp_size) {
+            const nv_bfloat162 tmpx = x2[col2];
+            const float2       tmpy = y2[col2];
+            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "unsupported type for the small-k path");
+    }
+
+    ggml_cuda_pdl_lc();
+    sumf = warp_reduce_sum<warp_size>(sumf);
+    if (lane == 0) {
+        dst[row] = sumf;
+    }
+}
+
+template <typename T>
+static bool mul_mat_vec_f_smallk_try(
+        const T * x, const float * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int64_t ncols, const int64_t nrows, const int64_t ncols_dst, const int64_t stride_row,
+        const int64_t nchannels_x, const int64_t nchannels_dst, const int64_t stride_channel_x,
+        const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_dst, cudaStream_t stream) {
+    if constexpr (!std::is_same_v<T, float> && !std::is_same_v<T, nv_bfloat16>) {
+        return false;
+    } else {
+        const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+        if (!ggml_cuda_mmvf_smallk_enabled() || ids != nullptr || has_fusion || ncols_dst != 1 || nsamples_dst != 1 ||
+            ncols > GGML_CUDA_MMVF_SMALLK_MAX || ncols % 64 != 0 || nchannels_dst % nchannels_x != 0 ||
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+            return false;
+        }
+        constexpr int rows_per_block = 8;
+        const uint3 channel_ratio = init_fastdiv_values(nchannels_dst / nchannels_x);
+        const dim3  block_nums((nrows + rows_per_block - 1) / rows_per_block, nchannels_dst, 1);
+        const dim3  block_dims(rows_per_block * 32, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = { block_nums, block_dims, 0, stream };
+        ggml_cuda_kernel_launch(mul_mat_vec_f_smallk<T, rows_per_block>, launch_params,
+            x, y, dst, (int) (ncols / 2), (int) nrows, (int) stride_row, channel_ratio,
+            (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst);
+        return true;
+    }
+}
+
 template<typename T>
 static void mul_mat_vec_f_cuda(
         const T * x, const float * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -616,6 +718,11 @@ static void mul_mat_vec_f_cuda(
         const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_x,
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         const int64_t ids_stride, enum ggml_prec prec, cudaStream_t stream) {
+
+    if (mul_mat_vec_f_smallk_try<T>(x, y, ids, fusion, dst, ncols, nrows, ncols_dst, stride_row, nchannels_x, nchannels_dst,
+                                    stride_channel_x, stride_channel_y, stride_channel_dst, nsamples_dst, stream)) {
+        return;
+    }
 
     if constexpr(std::is_same_v<T, half>) {
         if (prec == GGML_PREC_DEFAULT) {
