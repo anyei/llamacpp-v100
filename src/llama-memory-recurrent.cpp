@@ -196,6 +196,21 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // partial rollback via per-token snapshot index (bounded by n_rs_seq)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
                 const llama_pos rollback = cell.pos - (p0 - 1);
+                // TASKS #164: a memory that holds no recurrent state at all (every layer filtered out, e.g. the MTP
+                // draft context of a hybrid model whose NextN block is an attention layer) has nothing to roll back
+                // and no snapshots to pick: the tail just moves. Without this the draft context (n_rs_seq = 0)
+                // refuses every partial removal and the server aborts after the first rejected draft.
+                const bool stateless = std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * t) { return t == nullptr; })
+                                    && std::all_of(s_l.begin(), s_l.end(), [](const ggml_tensor * t) { return t == nullptr; })
+                                    && std::all_of(p_l.begin(), p_l.end(), [](const ggml_tensor * t) { return t == nullptr; });
+                if (stateless) {
+                    cell.pos = p0 - 1;
+                    return true;
+                }
+                // a cell shared by several sequences cannot move back for only one of them
+                if (cell.seq_id.size() > 1) {
+                    return false;
+                }
                 if (rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;

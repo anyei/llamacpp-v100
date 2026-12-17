@@ -158,6 +158,11 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_stream() const;
 
+    // The stream holding seq_id's cells.
+    uint32_t get_stream(llama_seq_id seq_id) const;
+
+    uint32_t get_n_seq_max() const { return n_seq_max; }
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;

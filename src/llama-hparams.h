@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <array>
+#include <cmath>
 #include <bitset>
 #include <cassert>
 
@@ -245,6 +246,15 @@ struct llama_hparams {
     // Indexer is "full" (1) or "shared" (0)
     // Shared indexers reuse top-k from previous full layer
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
+
+    // GLM-5.3-Flash k-pool indexer (TASKS #164): keys pooled by groups of kpool tokens; 0 = no pooling
+    uint32_t indexer_kpool     = 0;
+    bool     indexer_kpool_select_tail = true;
+    uint32_t indexer_kpool_row = 3;
+    bool     indexer_kpool_by_order = false;
+
+    // KDA decay gate (GLM-5.3-Flash): lb * sigmoid(-g * A) when finite, softplus(g) * A otherwise
+    float    kda_gate_lower_bound = -INFINITY;
 
     // DeepSeek-V4
     uint32_t dsv4_o_group_count        = 0;

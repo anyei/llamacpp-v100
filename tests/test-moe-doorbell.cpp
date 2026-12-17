@@ -130,6 +130,10 @@ int main() {
         { "clamped SwiGLU, T=4, 3 threads",              GGML_TYPE_Q3_K, GGML_TYPE_Q2_0, 4, 0.4f, false, 3 },
         { "DeepSeek-V4 clamp order, T=4, 3 threads",     GGML_TYPE_Q3_K, GGML_TYPE_Q2_0, 4, 0.4f, true,  3 },
         { "DeepSeek-V4 clamp order, q8_0, T=2",          GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, 0.4f, true,  1 },
+        // GLM-5.3-Flash expert types and its SwiGLU clamp (limit 10, DeepSeek-V4 order) (TASKS #164)
+        { "GLM-5.3 q3_K / q3_K, clamp 10, V4 order, T=4", GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, 4, 10.0f, true,  3 },
+        { "GLM-5.3 q2_K / q2_K, clamp 10, V4 order, T=8", GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, 8, 10.0f, true,  4 },
+        { "GLM-5.3 q4_K / q3_K, clamp 10, V4 order, T=1", GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, 1, 10.0f, true,  1 },
     };
     // same quantized inputs and the same dot products; SiLU (libm expf vs ggml's vector exp) can move an activation's
     // q8_0 rounding by one step, so the bound is a tolerance, not bit equality

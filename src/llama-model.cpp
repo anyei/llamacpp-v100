@@ -16,6 +16,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-kpool.h"
 #include "llama-memory-recurrent.h"
 
 #include "llama.h"
@@ -28,6 +29,8 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <functional>
@@ -38,6 +41,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+static size_t llama_host_ram_bytes(); // TASKS #164 S7.2 (defined with pin_host_weight_buffers)
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -303,6 +308,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen35moe(params);
         case LLM_ARCH_QWEN4EXP:
             return new llama_model_qwen4exp(params);
+        case LLM_ARCH_GLM5_NEXT:
+            return new llama_model_glm5_next(params);
         case LLM_ARCH_MISTRAL3:
             return new llama_model_mistral3(params);
         case LLM_ARCH_EAGLE3:
@@ -1216,6 +1223,7 @@ const char * llm_type_name(llm_type type) {
         case LLM_TYPE_235B_A22B:     return "235B.A22B";
         case LLM_TYPE_300B_A47B:     return "300B.A47B";
         case LLM_TYPE_310B_A15B:     return "310B.A15B";
+        case LLM_TYPE_320B_A18B:     return "320B.A18B";
         case LLM_TYPE_355B_A32B:     return "355B.A32B";
         case LLM_TYPE_397B_A17B:     return "397B.A17B";
         case LLM_TYPE_685B_A37B:     return "685B.A37B";
@@ -1419,6 +1427,11 @@ struct llama_model::impl {
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
 
+    // TASKS #164 S7.1 (impl doc section 6, L1): host-resident weight buffers page-locked with the CUDA driver
+    // (GGML_CUDA_REGISTER_HOST); unregistered in the destructor
+    std::vector<void *> pinned_bases;
+    void (*unregister_host_fn)(void *) = nullptr;
+
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
@@ -1452,6 +1465,13 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
+    }
+    // TASKS #164 S7.1: release the page locks before the buffers (and mappings) go away
+    if (pimpl && pimpl->unregister_host_fn) {
+        for (void * base : pimpl->pinned_bases) {
+            pimpl->unregister_host_fn(base);
+        }
+        pimpl->pinned_bases.clear();
     }
 }
 
@@ -2100,7 +2120,118 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // TASKS #164 S7.1 (impl doc section 6, L1): GGML_CUDA_REGISTER_HOST page-locks the host-resident weight buffers
+    // (the mapped GGUF regions and plain CPU buffers - the -ncmoe experts live there) with the CUDA driver, so every
+    // host->device copy of expert weights (the MoE cache fills, the prefill stream ring, the stock per-split expert
+    // copies) is a DMA transfer at PCIe speed instead of a CPU-staged copy at ~4 GB/s that competes with the compute
+    // threads. Opt-in: a refused registration is logged and that buffer stays pageable. Done after the data load so
+    // the pages exist, and after the LLAMA_MMAP_RANDOM advise (which may drop pages; registration repopulates them).
+    {
+        // default: on when the host-resident weights take at most half of the machine's RAM (page-locked memory is
+        // not reclaimable, and a serve must leave room for the page cache and the other tenants); GGML_CUDA_REGISTER_HOST=1
+        // forces it, =0 disables it
+        bool pin = false;
+        if (const char * e = getenv("GGML_CUDA_REGISTER_HOST")) {
+            pin = atoi(e) != 0;
+        } else {
+            size_t host_bytes = 0;
+            for (auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+                for (auto & buf : bufs) {
+                    if (ggml_backend_buffer_is_host(buf.get())) {
+                        const char * n = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf.get()));
+                        if (n && (strcmp(n, "CPU") == 0 || strncmp(n, "CPU_Mapped", 10) == 0)) {
+                            host_bytes += ggml_backend_buffer_get_size(buf.get());
+                        }
+                    }
+                }
+            }
+            const size_t ram = llama_host_ram_bytes();
+            pin = host_bytes > 0 && ram > 0 && host_bytes * 2 <= ram;
+            if (host_bytes > 0 && !pin) {
+                LLAMA_LOG_INFO("%s: host weights %.1f GiB exceed half of the %.1f GiB RAM - not page-locked (GGML_CUDA_REGISTER_HOST=1 forces it)\n",
+                        __func__, host_bytes / 1024.0 / 1024.0 / 1024.0, ram / 1024.0 / 1024.0 / 1024.0);
+            }
+        }
+        if (pin) {
+            pin_host_weight_buffers();
+        }
+    }
+
     return true;
+}
+
+// total physical RAM of the host (0 if unknown)
+static size_t llama_host_ram_bytes() {
+#if defined(__linux__)
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+                fclose(f);
+                return (size_t) kb * 1024;
+            }
+        }
+        fclose(f);
+    }
+#endif
+    return 0;
+}
+
+void llama_model::pin_host_weight_buffers() {
+    typedef bool (*register_host_fn_t)(void *, size_t);
+    register_host_fn_t register_fn = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count() && register_fn == nullptr; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        register_fn = (register_host_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+        if (register_fn != nullptr) {
+            pimpl->unregister_host_fn = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+        }
+    }
+    if (register_fn == nullptr) {
+        LLAMA_LOG_WARN("%s: GGML_CUDA_REGISTER_HOST set but no GPU backend offers host registration - weights stay pageable\n", __func__);
+        return;
+    }
+    const size_t page = 4096;
+    size_t n_bufs = 0, n_bytes = 0, n_failed = 0;
+    const int64_t t0 = ggml_time_us();
+    for (auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        for (auto & buf : bufs) {
+            if (!ggml_backend_buffer_is_host(buf.get())) {
+                continue;
+            }
+            // the plain CPU buffer type ("CPU") and the mapped-GGUF type ("CPU_Mapped", a separate buft); skip the
+            // GPU's pinned host type (CUDA_Host: already page-locked) and the repacked / AMX extra types
+            const char * buft_name = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf.get()));
+            if (buft_name == nullptr || (strcmp(buft_name, "CPU") != 0 && strncmp(buft_name, "CPU_Mapped", 10) != 0)) {
+                continue;
+            }
+            const size_t size = ggml_backend_buffer_get_size(buf.get());
+            char * base = (char *) ggml_backend_buffer_get_base(buf.get());
+            if (size == 0 || base == nullptr) {
+                continue;
+            }
+            char * start = (char *) ((uintptr_t) base & ~(uintptr_t) (page - 1));
+            char * end   = (char *) (((uintptr_t) (base + size) + page - 1) & ~(uintptr_t) (page - 1));
+            if (register_fn(start, (size_t) (end - start))) {
+                pimpl->pinned_bases.push_back(start);
+                n_bufs++;
+                n_bytes += (size_t) (end - start);
+            } else {
+                n_failed++;
+                LLAMA_LOG_WARN("%s: could not page-lock %s (%.2f MiB) - it stays pageable\n", __func__,
+                        ggml_backend_buffer_name(buf.get()), size / 1024.0 / 1024.0);
+            }
+        }
+    }
+    LLAMA_LOG_INFO("%s: GGML_CUDA_REGISTER_HOST: %zu host weight buffer(s) page-locked, %.2f GiB in %.1f s%s\n", __func__,
+            n_bufs, n_bytes / 1024.0 / 1024.0 / 1024.0, (ggml_time_us() - t0) / 1e6,
+            n_failed ? " (some refused, see above)" : "");
 }
 
 void llama_model::prefetch_rows(const struct ggml_tensor * t, const int32_t * rows, size_t n_rows) const {
@@ -2535,6 +2666,50 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     switch (arch) {
         // Models that need specific instantiation should be handled in the
         // switch statement
+        case LLM_ARCH_GLM5_NEXT:
+            {
+                // KDA layers are recurrent, the DSA layers use a K-only MLA cache plus a k-pool indexer cache.
+                // The NextN block is never attended by the trunk graph (TASKS #164, from upstream glm5-next)
+                llama_memory_hybrid_kpool::layer_filter_cb filter_attn = [&](uint32_t il) {
+                    return il < hparams.n_layer() && !hparams.is_recr(il);
+                };
+                llama_memory_hybrid_kpool::layer_filter_cb filter_idx = [&](uint32_t il) {
+                    return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
+                };
+                llama_memory_hybrid_kpool::layer_filter_cb filter_recr = [&](uint32_t il) {
+                    return il < hparams.n_layer() && hparams.is_recr(il);
+                };
+
+                // the draft head is a single DSA layer
+                if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                    if (hparams.n_layer_nextn == 0) {
+                        throw std::runtime_error("GLM5-Next MTP requires the NextN block (blk.45.*) in the GGUF");
+                    }
+                    filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    filter_idx  = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    filter_recr = [&](uint32_t)    { return false; };
+                }
+
+                res = new llama_memory_hybrid_kpool(
+                    /* model             */ *this,
+                    /* attn_type_k       */ params.type_k,
+                    /* attn_type_v       */ params.type_v,
+                    /* attn_v_trans      */ !cparams.flash_attn,
+                    /* attn_kv_size      */ cparams.n_ctx_seq,
+                    /* attn_n_pad        */ 1,
+                    /* attn_n_swa        */ hparams.n_swa,
+                    /* attn_swa_type     */ hparams.swa_type,
+                    /* recurrent_type_r  */ GGML_TYPE_F32,
+                    /* recurrent_type_s  */ GGML_TYPE_F32,
+                    /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                    /* n_seq_max         */ cparams.n_seq_max,
+                    /* n_rs_seq          */ cparams.n_rs_seq,
+                    /* offload           */ offload_kqv_eff,
+                    /* unified           */ cparams.kv_unified,
+                    /* filter_attn       */ std::move(filter_attn),
+                    /* filter_recr       */ std::move(filter_recr),
+                    /* filter_idx        */ std::move(filter_idx));
+            } break;
         case LLM_ARCH_BERT:
         case LLM_ARCH_JINA_BERT_V2:
         case LLM_ARCH_JINA_BERT_V3:
@@ -3022,6 +3197,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_GLM5_NEXT:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
@@ -3390,4 +3566,23 @@ bool llama_model_dspark_has_conf(const struct llama_model * model) {
 
 llama_split_mode llama_model_split_mode(const struct llama_model * model) {
     return model->split_mode();
+}
+
+llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe) const {
+    int trunk = 0;
+    int mtp   = 0;
+
+    // a file without the first trunk layer is MTP-only, a file without the first NextN layer is trunk-only
+    if (hparams.n_layer_nextn > 0) {
+        if (ml.get_weight(tn(trunk_probe, "weight", 0).str().c_str()) == nullptr) {
+            trunk = TENSOR_NOT_REQUIRED;
+        }
+        if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) == nullptr) {
+            mtp = TENSOR_NOT_REQUIRED;
+        }
+    }
+
+    // the fork has no --no-mtp load switch: a NextN block present in the file is always loaded
+
+    return { trunk, mtp };
 }

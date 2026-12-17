@@ -121,7 +121,7 @@ std::unique_ptr<llama_moe_doorbell> llama_moe_doorbell::create(const llama_moe_c
     db->mailbox = (char *) ggml_backend_buffer_get_base(db->buf.get());
     memset(db->mailbox, 0, size);
 
-    const bool gate_clamp_first = model.arch == LLM_ARCH_DEEPSEEK4;
+    const bool gate_clamp_first = model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_GLM5_NEXT;
     for (size_t i = 0; i < cache.n_layers(); ++i) {
         const llama_moe_cache_layer * l = cache.layer_at(i);
         slot_info s;

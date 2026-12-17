@@ -4706,7 +4706,8 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
 }
 
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
-    if (getenv("GGML_CUDA_REGISTER_HOST") == nullptr) {
+    // TASKS #164 S7.2: the caller (llama's loader) decides when to register; only an explicit "0" refuses here
+    if (const char * e = getenv("GGML_CUDA_REGISTER_HOST"); e != nullptr && atoi(e) == 0) {
         return false;
     }
 
@@ -4729,7 +4730,7 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
 }
 
 void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
-    if (getenv("GGML_CUDA_REGISTER_HOST") == nullptr) {
+    if (const char * e = getenv("GGML_CUDA_REGISTER_HOST"); e != nullptr && atoi(e) == 0) {
         return;
     }
 
