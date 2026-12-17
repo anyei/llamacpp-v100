@@ -2629,6 +2629,19 @@ extern "C" {
             float                 eps,
             int32_t               n_iter);
 
+    // TASKS #164 L7.7a: hc_comb that also writes the pre and post gates -> [hc, hc + 2, n_tokens]:
+    //   [:, 0..hc-1, t] = comb as above
+    //   [:, hc,      t] = pre [dst]  = sigmoid(mixes[dst, t]*scale[0] + base[dst])*1 + eps
+    //   [:, hc + 1,  t] = post[dst]  = sigmoid(mixes[hc + dst, t]*scale[1] + base[hc + dst])*2
+    // (the same float expressions, in the same order, as the four separate ops the graph used before)
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_comb_gates(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mixes,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 eps,
+            int32_t               n_iter);
+
     // hc_pre: x [n_embd, hc, n_tokens], weights [hc, n_tokens] -> [n_embd, n_tokens]
     //   result[i, t] = sum_h x[i, h, t]*weights[h, t]
     //

@@ -11004,9 +11004,11 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
 
     const int64_t n_tokens = mixes->ne[1];
 
+    const bool with_gates = ggml_get_op_params_i32(dst, 2) != 0; // TASKS #164 L7.7a
+
     GGML_ASSERT(mixes->ne[0] == hc_mix_dim);
     GGML_ASSERT(dst->ne[0] == hc);
-    GGML_ASSERT(dst->ne[1] == hc);
+    GGML_ASSERT(dst->ne[1] == (with_gates ? hc + 2 : hc));
     GGML_ASSERT(dst->ne[2] == n_tokens);
     GGML_ASSERT(scale->ne[0] >= 3);
     GGML_ASSERT(base->ne[0] == hc_mix_dim);
@@ -11068,6 +11070,35 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
             for (int64_t idst = 0; idst < hc; ++idst) {
                 const int64_t idx = idst + hc*isrc;
                 *(float *) ((char *) dst->data + idst*nbd0 + isrc*nbd1 + it*nbd2) = comb[idx];
+            }
+        }
+
+        if (with_gates) {
+            // the four separate ops computed: mul, add, sigmoid, scale(+bias) - each a rounded float step; the
+            // volatile stops the compiler from contracting the multiply and the add into one fma
+            const float scale_pre  = *(const float *) ((const char *) scale->data + 0*nbs0);
+            const float scale_post = *(const float *) ((const char *) scale->data + 1*nbs0);
+            for (int64_t idst = 0; idst < hc; ++idst) {
+                {
+                    const float xv = *(const float *) ((const char *) mixes->data + idst*nbm0 + it*nbm1);
+                    const float bv = *(const float *) ((const char *) base->data  + idst*nbb0);
+                    volatile float m = xv * scale_pre;
+                    float v = m + bv;
+                    v = 1.0f / (1.0f + expf(-v));
+                    volatile float s = v * 1.0f;
+                    v = s + eps;
+                    *(float *) ((char *) dst->data + idst*nbd0 + hc*nbd1 + it*nbd2) = v;
+                }
+                {
+                    const float xv = *(const float *) ((const char *) mixes->data + (hc + idst)*nbm0 + it*nbm1);
+                    const float bv = *(const float *) ((const char *) base->data  + (hc + idst)*nbb0);
+                    volatile float m = xv * scale_post;
+                    float v = m + bv;
+                    v = 1.0f / (1.0f + expf(-v));
+                    volatile float s = v * 2.0f;
+                    v = s + 0.0f;
+                    *(float *) ((char *) dst->data + idst*nbd0 + (hc + 1)*nbd1 + it*nbd2) = v;
+                }
             }
         }
     }

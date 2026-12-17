@@ -92,6 +92,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <set>
 #include <vector>
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
@@ -1817,6 +1818,54 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
+// TASKS #164 L7.3: gate GEMV -> CLAMP, up GEMV -> CLAMP, GLU(clamped gate, clamped up): the fused gate / up GEMV with the
+// two limits applied in its epilogue. Returns the gate and up GEMV nodes through the out-params.
+static bool ggml_cuda_should_fuse_mul_mat_clamp_glu(const ggml_cgraph * cgraph, int node_idx,
+                                                    const ggml_tensor ** gate_out, const ggml_tensor ** up_out) {
+    const ggml_tensor * n0  = cgraph->nodes[node_idx];
+    const ggml_tensor * n1  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * n2  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * n3  = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * glu = cgraph->nodes[node_idx + 4];
+
+    if (glu->op != GGML_OP_GLU || n1->op != GGML_OP_CLAMP || n3->op != GGML_OP_CLAMP || n0->op != n2->op ||
+        (n0->op != GGML_OP_MUL_MAT && n0->op != GGML_OP_MUL_MAT_ID)) {
+        return false;
+    }
+    const ggml_tensor * clamp_gate = glu->src[0];
+    const ggml_tensor * clamp_up   = glu->src[1];
+    if (clamp_gate == nullptr || clamp_up == nullptr || clamp_gate == clamp_up ||
+        !((clamp_gate == n1 && clamp_up == n3) || (clamp_gate == n3 && clamp_up == n1))) {
+        return false;
+    }
+    const ggml_tensor * gate = clamp_gate->src[0];
+    const ggml_tensor * up   = clamp_up->src[0];
+    if (!((gate == n0 && up == n2) || (gate == n2 && up == n0))) {
+        return false;
+    }
+    if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || clamp_gate->type != GGML_TYPE_F32 ||
+        clamp_up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (up->src[0]->type != gate->src[0]->type || !ggml_are_same_shape(up->src[0], gate->src[0]) ||
+        !ggml_are_same_stride(up->src[0], gate->src[0]) || up->src[1] != gate->src[1]) {
+        return false;
+    }
+    if (n0->op == GGML_OP_MUL_MAT_ID && up->src[2] != gate->src[2]) {
+        return false;
+    }
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
+        return false;
+    }
+    if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
+        return false;
+    }
+    *gate_out = gate;
+    *up_out   = up;
+    return true;
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -3017,6 +3066,28 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     return true;
 }
 
+// GGML_CUDA_L7_TRACE=1: log (once per node name) why an L7 pattern did not fuse
+static bool ggml_cuda_l7_trace() {
+    static const bool on = getenv("GGML_CUDA_L7_TRACE") != nullptr && atoi(getenv("GGML_CUDA_L7_TRACE")) != 0;
+    return on;
+}
+static void ggml_cuda_l7_trace_once(const ggml_tensor * node, const char * what) {
+    static std::set<std::string> seen;
+    std::string key = std::string(node->name) + "|" + what;
+    if (seen.insert(key).second) {
+        GGML_LOG_INFO("l7-trace: %-40s %s\n", node->name, what);
+    }
+}
+
+// TASKS #164 L7.3: byte-range overlap of two allocated tensors (the same rule the generic check uses)
+static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const int64_t a0 = (int64_t) a->data;
+    const int64_t a1 = a0 + (int64_t) ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+    const int64_t b0 = (int64_t) b->data;
+    const int64_t b1 = b0 + (int64_t) ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+    return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
+}
+
 // returns whether the write (out) nodes overwrite the read nodes in operation
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_idx,
@@ -3102,6 +3173,64 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     std::initializer_list<enum ggml_op> mul_mat_id_glu_ops = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
     std::initializer_list<enum ggml_op> mul_mat_glu_ops    = { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
 
+    // TASKS #164 L7.3
+    std::initializer_list<enum ggml_op> mul_mat_clamp_glu_ops    = { GGML_OP_MUL_MAT,    GGML_OP_CLAMP, GGML_OP_MUL_MAT,    GGML_OP_CLAMP, GGML_OP_GLU };
+    std::initializer_list<enum ggml_op> mul_mat_id_clamp_glu_ops = { GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP, GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP, GGML_OP_GLU };
+
+    if (is_equal(mul_mat_clamp_glu_ops, ops) || is_equal(mul_mat_id_clamp_glu_ops, ops)) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 4 })) {
+            if (ggml_cuda_l7_trace() && cgraph->nodes[node_idx]->op == ops.begin()[0] && cgraph->nodes[node_idx + 1]->op == GGML_OP_CLAMP) {
+                ggml_cuda_l7_trace_once(cgraph->nodes[node_idx], "clamp-glu: subgraph check failed");
+            }
+            return false;
+        }
+        const ggml_tensor * gate = nullptr;
+        const ggml_tensor * up   = nullptr;
+        if (!ggml_cuda_should_fuse_mul_mat_clamp_glu(cgraph, node_idx, &gate, &up)) {
+            if (ggml_cuda_l7_trace()) {
+                ggml_cuda_l7_trace_once(cgraph->nodes[node_idx], "clamp-glu: shape / operand check failed");
+            }
+            return false;
+        }
+        // Overlap check with one exemption: the quantized GEMV path (the only one this pattern dispatches to)
+        // copies the activation into a q8_1 buffer before the fused kernel writes its output, so the output may
+        // legally reuse the activation's memory - and the allocator does exactly that for the shared expert, whose
+        // input dies after the two GEMVs. The generic check refused every shared-expert pair for that reason.
+        {
+            const ggml_tensor * out       = cgraph->nodes[node_idx + 4];
+            const bool          quantized = ggml_is_quantized(gate->src[0]->type) && ggml_is_quantized(up->src[0]->type);
+            for (int j = node_idx; j < node_idx + 5; ++j) {
+                const ggml_tensor * n = cgraph->nodes[j];
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    const ggml_tensor * src = n->src[s];
+                    if (src == nullptr || src->op == GGML_OP_NONE || src->buffer == nullptr || out->buffer == nullptr) {
+                        continue;
+                    }
+                    if (quantized && (src == gate->src[1] || src == up->src[1])) {
+                        continue; // the activation: read into the q8_1 buffer before any write
+                    }
+                    bool intermediate = false;
+                    for (int k = node_idx; k < j; ++k) {
+                        if (cgraph->nodes[k] == src) {
+                            intermediate = true;
+                            break;
+                        }
+                    }
+                    if (intermediate) {
+                        continue;
+                    }
+                    if (ggml_cuda_tensors_overlap(out, src)) {
+                        if (ggml_cuda_l7_trace()) {
+                            ggml_cuda_l7_trace_once(cgraph->nodes[node_idx], "clamp-glu: memory-range check failed");
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     if ((is_equal(mul_mat_bias_glu_ops, ops) || is_equal(mul_mat_id_bias_glu_ops, ops)) &&
         ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 4 })) {
         const ggml_tensor * ffn_gate      = cgraph->nodes[node_idx];
@@ -3184,6 +3313,20 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
 
         return true;
+    }
+
+    // TASKS #164 L7.1: RMS_NORM + SCALE (no bias) -> one kernel
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_SCALE) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * scale    = cgraph->nodes[node_idx+1];
+
+        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
+        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+
+        float bias;
+        memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
+
+        return bias == 0.0f && scale->type == GGML_TYPE_F32;
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_SSM_CONV && ops.begin()[1] == GGML_OP_UNARY
@@ -3300,6 +3443,128 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     }
 
     return false;
+}
+
+// TASKS #164 L7: the fusions added for the GPU floor work are behind one switch (default on) so an A/B toggles only
+// them - GGML_CUDA_DISABLE_FUSION turns off every fusion, and the older ones are not bit-exact against their unfused forms.
+static bool ggml_cuda_l7_fusion_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_L7_FUSION");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// TASKS #164 L7.2: match a run of element-wise nodes starting at node i (see docs/glm53-flash-implementation.md 7.4)
+// and run it as one kernel. Returns the number of extra nodes consumed (0 = no fusion).
+static int ggml_cuda_try_ew_chain(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * head = cgraph->nodes[i];
+    if (head->type != GGML_TYPE_F32 || head->src[0] == nullptr || head->src[0]->type != GGML_TYPE_F32 ||
+        head->src[0]->nb[0] != sizeof(float) || ggml_is_empty(head) || ggml_nelements(head) >= (int64_t) INT32_MAX ||
+        ggml_nbytes(head->src[0]) / sizeof(float) >= (size_t) UINT32_MAX) {
+        return 0;
+    }
+
+    ggml_cuda_ew_chain chain{};
+    int n = 0;
+    const ggml_tensor * prev = nullptr;
+
+    for (int j = i; j < cgraph->n_nodes && n < GGML_CUDA_EW_CHAIN_MAX_OPS; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->type != GGML_TYPE_F32) {
+            break;
+        }
+        if (j > i && (!ggml_are_same_shape(node, head) || !ggml_node_has_n_uses(cgraph, j - 1, 1))) {
+            break; // the previous node must be a single-use, non-view, non-output intermediate
+        }
+
+        ggml_cuda_ew_op op{};
+        const ggml_tensor * ext = nullptr;
+        bool ok = true;
+        switch (node->op) {
+            case GGML_OP_ADD:
+            case GGML_OP_SUB:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV: {
+                op.kind = node->op == GGML_OP_ADD ? GGML_CUDA_EW_ADD : node->op == GGML_OP_SUB ? GGML_CUDA_EW_SUB :
+                          node->op == GGML_OP_MUL ? GGML_CUDA_EW_MUL : GGML_CUDA_EW_DIV;
+                if (j == i || node->src[0] == prev) {
+                    ext = node->src[1];
+                } else if ((node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) && node->src[1] == prev &&
+                           ggml_are_same_shape(node->src[0], node)) {
+                    ext = node->src[0]; // commutative, the chain value is the second operand
+                } else {
+                    ok = false;
+                }
+                if (ok && (ext == nullptr || ext->type != GGML_TYPE_F32 || ext->nb[0] != sizeof(float) || ext->data == nullptr)) {
+                    ok = false;
+                }
+                // the other operand must be materialized: not one of the chain's own (unwritten) intermediates
+                for (int q = i; ok && q < j; ++q) {
+                    if (ext == cgraph->nodes[q] || (ext->view_src != nullptr && ext->view_src == cgraph->nodes[q])) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    op.src1 = (const float *) ext->data;
+                    for (int d = 0; d < 4; ++d) {
+                        op.ne1[d] = (uint32_t) ext->ne[d];
+                        op.nb1[d] = (uint32_t) (ext->nb[d] / sizeof(float));
+                    }
+                    op.mode = ggml_nelements(ext) == 1 ? 1 : (ggml_are_same_shape(ext, node) && ggml_is_contiguous(ext)) ? 2 : 0;
+                }
+            } break;
+            case GGML_OP_SCALE:
+                ok = (j == i || node->src[0] == prev);
+                op.kind = GGML_CUDA_EW_SCALE;
+                memcpy(&op.p0, (const float *) node->op_params + 0, sizeof(float));
+                memcpy(&op.p1, (const float *) node->op_params + 1, sizeof(float));
+                break;
+            case GGML_OP_CLAMP:
+                ok = (j == i || node->src[0] == prev);
+                op.kind = GGML_CUDA_EW_CLAMP;
+                memcpy(&op.p0, (const float *) node->op_params + 0, sizeof(float));
+                memcpy(&op.p1, (const float *) node->op_params + 1, sizeof(float));
+                break;
+            case GGML_OP_UNARY:
+                ok = (j == i || node->src[0] == prev) && ggml_cuda_ew_chain_supports_unary(ggml_get_unary_op(node));
+                op.kind  = GGML_CUDA_EW_UNARY;
+                op.unary = (int32_t) ggml_get_unary_op(node);
+                break;
+            default:
+                ok = false;
+                break;
+        }
+        if (!ok) {
+            break;
+        }
+        chain.ops[n++] = op;
+        prev = node;
+    }
+
+    // the last node is written contiguously by the kernel and must own its memory
+    while (n >= 2) {
+        const ggml_tensor * last = cgraph->nodes[i + n - 1];
+        if (last->view_src == nullptr && ggml_is_contiguous(last) && last->data != nullptr) {
+            break;
+        }
+        n--;
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    const ggml_tensor * last = cgraph->nodes[i + n - 1];
+    chain.n_ops = n;
+    chain.src0  = (const float *) head->src[0]->data;
+    chain.dst   = (float *) last->data;
+    for (int d = 0; d < 4; ++d) {
+        chain.ne[d]  = (uint32_t) last->ne[d];
+        chain.nb0[d] = (uint32_t) (head->src[0]->nb[d] / sizeof(float));
+    }
+
+    ggml_cuda_op_ew_chain(*cuda_ctx, chain, ggml_nelements(last));
+    return n - 1;
 }
 
 // try and fuse nodes and return the number of nodes to skip
@@ -3792,6 +4057,38 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_node_count  = 5;
                 break;
             }
+        } else if (ggml_cuda_l7_fusion_enabled() &&
+                   ggml_cuda_can_fuse(cgraph, i, { op, GGML_OP_CLAMP, op, GGML_OP_CLAMP, GGML_OP_GLU }, {})) {
+            // TASKS #164 L7.3: the quantized gate / up GEMV pair with the swiglu limits, in one launch
+            const ggml_tensor * gate_c = nullptr;
+            const ggml_tensor * up_c   = nullptr;
+            if (!ggml_cuda_should_fuse_mul_mat_clamp_glu(cgraph, i, &gate_c, &up_c)) {
+                continue;
+            }
+            ggml_tensor * glu        = cgraph->nodes[i + 4];
+            ggml_tensor * clamp_gate = glu->src[0];
+            ggml_tensor * clamp_up   = glu->src[1];
+            ggml_tensor * gate       = clamp_gate->src[0];
+            ggml_tensor * up         = clamp_up->src[0];
+
+            if (!ggml_cuda_should_fuse_mul_mat_vec_q(up) && ggml_cuda_l7_trace()) {
+                ggml_cuda_l7_trace_once(up, "clamp-glu: mmvq refused the up GEMV");
+            }
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate   = gate->src[0];
+                fusion_data.glu_op = ggml_get_glu_op(glu);
+                fusion_data.clamp  = true;
+                memcpy(&fusion_data.gate_min, (const float *) clamp_gate->op_params + 0, sizeof(float));
+                memcpy(&fusion_data.gate_max, (const float *) clamp_gate->op_params + 1, sizeof(float));
+                memcpy(&fusion_data.x_min,    (const float *) clamp_up->op_params + 0,   sizeof(float));
+                memcpy(&fusion_data.x_max,    (const float *) clamp_up->op_params + 1,   sizeof(float));
+
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 5;
+                break;
+            }
         } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
             ggml_tensor * gate = glu->src[0];
@@ -3998,6 +4295,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    if (ggml_cuda_l7_fusion_enabled() && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
+        ggml_cuda_op_rms_norm_scale_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -4023,6 +4325,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
+    }
+
+    // TASKS #164 L7.2: generic element-wise chains, after every specific fusion had its chance
+    if (ggml_cuda_l7_fusion_enabled()) {
+        const int skip = ggml_cuda_try_ew_chain(cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
     }
 
     return 0;

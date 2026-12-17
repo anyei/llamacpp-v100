@@ -211,7 +211,7 @@ static ggml_tensor * glm5_conv1d(ggml_cgraph * gf, ggml_context * ctx0,
                                  int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
                                  int64_t d_conv, int64_t head_dim, int64_t n_head,
                                  int64_t n_seq_tokens, int64_t n_seqs, int64_t n_tokens, int64_t kv_head,
-                                 int64_t mem_size, int64_t K_rs) {
+                                 int64_t mem_size, int64_t K_rs, ggml_tensor * x_proj_in = nullptr) {
     const int64_t d_inner         = head_dim * n_head;
     const int64_t conv_state_size = (d_conv - 1) * d_inner;
     const int64_t n_embd_r_total  = 3 * conv_state_size;
@@ -221,7 +221,7 @@ static ggml_tensor * glm5_conv1d(ggml_cgraph * gf, ggml_context * ctx0,
         n_embd_r_total * ggml_element_size(conv_state_all),
         qkv * conv_state_size * ggml_element_size(conv_state_all));
 
-    ggml_tensor * x_proj = ggml_mul_mat(ctx0, proj_w, x);
+    ggml_tensor * x_proj = x_proj_in != nullptr ? x_proj_in : ggml_mul_mat(ctx0, proj_w, x);
     ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
     ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
 
@@ -476,13 +476,39 @@ ggml_tensor * llama_model_glm5_next::graph::build_hc_pre(
     ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
+    // TASKS #164 L7.7a: one comb kernel writes comb, pre and post (LLAMA_HC_GATES_FUSED=0 keeps the separate chains)
+    static const bool hc_gates_fused = [] {
+        // default OFF: gate 7 (2026-10-12) found this variant not bit-identical to the separate gate ops (bisect arm A);
+        // LLAMA_HC_GATES_FUSED=1 enables it until the rounding difference is found
+        const char * env = getenv("LLAMA_HC_GATES_FUSED");
+        return env != nullptr && atoi(env) != 0;
+    }();
+
+    ggml_tensor * pre = nullptr;
+
+    if (cparams.fused_dsv4_hc_comb && hc_gates_fused) {
+        ggml_tensor * all = ggml_dsv4_hc_comb_gates(ctx0, mixes, hc_scale, hc_base, hparams.dsv4_hc_eps,
+                (int32_t) hparams.dsv4_hc_sinkhorn_iters);
+        cb(all, "hc_comb_gates", il);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_COMB, all, il});
+
+        *comb = ggml_view_3d(ctx0, all, hc, hc, nt, all->nb[1], all->nb[2], 0);
+        pre   = ggml_view_2d(ctx0, all, hc, nt, all->nb[2], hc*all->nb[1]);
+        *post = ggml_view_2d(ctx0, all, hc, nt, all->nb[2], (hc + 1)*all->nb[1]);
+        cb(pre, "hc_pre", il);
+        cb(*post, "hc_post", il);
+        cb(*comb, "hc_comb", il);
+
+        return build_hc_pre(x, pre, il);
+    }
+
     ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);
     ggml_tensor * scale_post = dsv4_view_1d(ctx0, hc_scale, 1, 1);
 
     ggml_tensor * base_pre  = dsv4_view_1d(ctx0, hc_base, hc, 0);
     ggml_tensor * base_post = dsv4_view_1d(ctx0, hc_base, hc, hc);
 
-    ggml_tensor * pre = dsv4_view_2d(ctx0, mixes, hc, nt, 0);
+    pre = dsv4_view_2d(ctx0, mixes, hc, nt, 0);
     pre = dsv4_hc_affine(ctx0, pre, scale_pre, base_pre);
     pre = ggml_sigmoid(ctx0, pre);
     pre = ggml_scale_bias(ctx0, pre, 1.0f, hparams.dsv4_hc_eps);
@@ -837,15 +863,43 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     const int64_t mem_size = mctx_cur->get_size();
     const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
 
-    ggml_tensor * Qcur = glm5_conv1d(gf, ctx0, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs);
-    ggml_tensor * Kcur = glm5_conv1d(gf, ctx0, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs);
-    ggml_tensor * Vcur = glm5_conv1d(gf, ctx0, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs);
+    // TASKS #164 L7.5b: at decode the q, k, v projections come out of one GEMV over the aliased weights; the slices
+    // are views of one column (contiguous). Prefill keeps the three GEMVs.
+    ggml_tensor * q_proj = nullptr;
+    ggml_tensor * k_proj = nullptr;
+    ggml_tensor * v_proj = nullptr;
+    if (layer.wqkv_alias != nullptr && n_tokens == 1) {
+        ggml_tensor * qkv = ggml_mul_mat(ctx0, layer.wqkv_alias, cur);
+        cb(qkv, "kda_qkv", il);
+        const size_t es = ggml_element_size(qkv);
+        q_proj = ggml_view_2d(ctx0, qkv, d_inner, n_tokens, qkv->nb[1], 0);
+        k_proj = ggml_view_2d(ctx0, qkv, d_inner, n_tokens, qkv->nb[1],   d_inner*es);
+        v_proj = ggml_view_2d(ctx0, qkv, d_inner, n_tokens, qkv->nb[1], 2*d_inner*es);
+    }
+    ggml_tensor * Qcur = glm5_conv1d(gf, ctx0, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs, q_proj);
+    ggml_tensor * Kcur = glm5_conv1d(gf, ctx0, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs, k_proj);
+    ggml_tensor * Vcur = glm5_conv1d(gf, ctx0, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs, v_proj);
     cb(Qcur, "kda_q_conv", il);
     cb(Kcur, "kda_k_conv", il);
     cb(Vcur, "kda_v_conv", il);
 
     // Decay gate, ssm_a holds -exp(A_log)
-    ggml_tensor * f_a = ggml_mul_mat(ctx0, layer.ssm_f_a, cur);
+    // TASKS #164 L7.4a: at decode the three gate projections (f_a, g_a, beta) come out of one GEMV on the stacked
+    // tensor; the slices are plain views (one column, so contiguous). Prefill keeps the three GEMVs.
+    ggml_tensor * f_a  = nullptr;
+    ggml_tensor * g_a  = nullptr;
+    ggml_tensor * beta = nullptr;
+    if (layer.ssm_fgb != nullptr && n_tokens == 1) {
+        ggml_tensor * fgb = ggml_mul_mat(ctx0, layer.ssm_fgb, cur);
+        cb(fgb, "kda_fgb", il);
+        f_a  = ggml_view_2d(ctx0, fgb, head_dim,   n_tokens, fgb->nb[1], 0);
+        g_a  = ggml_view_2d(ctx0, fgb, head_dim,   n_tokens, fgb->nb[1], head_dim*ggml_element_size(fgb));
+        beta = ggml_view_2d(ctx0, fgb, n_head_kda, n_tokens, fgb->nb[1], 2*head_dim*ggml_element_size(fgb));
+    } else {
+        f_a  = ggml_mul_mat(ctx0, layer.ssm_f_a, cur);
+        g_a  = ggml_mul_mat(ctx0, layer.ssm_g_a, cur);
+        beta = ggml_mul_mat(ctx0, layer.ssm_beta, cur);
+    }
     ggml_tensor * g1  = ggml_mul_mat(ctx0, layer.ssm_f_b, f_a);
     g1 = ggml_add(ctx0, g1, layer.ssm_dt_b);
 
@@ -865,7 +919,6 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
     g1 = ggml_reshape_4d(ctx0, g1, head_dim, n_head_kda, n_seq_tokens, n_seqs);
 
-    ggml_tensor * beta = ggml_mul_mat(ctx0, layer.ssm_beta, cur);
     beta = ggml_reshape_4d(ctx0, beta, 1, n_head_kda, n_seq_tokens, n_seqs);
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
@@ -884,7 +937,6 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
     cb(output, "kda_scan_out", il);
 
     // output gate, then RMSNorm(o) * Sigmoid(g2)
-    ggml_tensor * g_a = ggml_mul_mat(ctx0, layer.ssm_g_a, cur);
     ggml_tensor * g2  = ggml_mul_mat(ctx0, layer.ssm_g_b, g_a);
     g2 = ggml_reshape_3d(ctx0, g2, head_dim, n_head_kda, n_tokens);
 

@@ -2157,7 +2157,152 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    merge_kda_gate_projections();
+    alias_kda_qkv_projections();
+
     return true;
+}
+
+// TASKS #164 L7.5b: the loader allocates attn_q, attn_k, attn_v of a KDA layer one after the other in the same buffer, and
+// their row sizes are multiples of the buffer alignment, so the three usually sit back to back. When they do, a tensor
+// of 3 x the rows that points at attn_q's data covers all three (no copy, no extra VRAM); decode runs one GEMV over it
+// (one activation quantization, one launch instead of three) and views the q / k / v slices. Each output row is the same
+// dot product by the same kernel row mapping as before, so the result is bit-identical. LLAMA_KDA_FUSED_QKV=0 disables.
+void llama_model::alias_kda_qkv_projections() {
+    {
+        const char * env = getenv("LLAMA_KDA_FUSED_QKV");
+        if (env != nullptr && atoi(env) == 0) {
+            return;
+        }
+    }
+    std::vector<int> ils;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        const auto & l = layers[il];
+        if (!l.wq || !l.wk || !l.wv || !l.ssm_q_conv) { // KDA layers only
+            continue;
+        }
+        if (l.wq->type != l.wk->type || l.wq->type != l.wv->type ||
+            l.wq->ne[0] != l.wk->ne[0] || l.wq->ne[0] != l.wv->ne[0] ||
+            l.wq->view_src || l.wk->view_src || l.wv->view_src ||
+            !ggml_is_contiguous(l.wq) || !ggml_is_contiguous(l.wk) || !ggml_is_contiguous(l.wv) ||
+            l.wq->buffer == nullptr || l.wq->buffer != l.wk->buffer || l.wq->buffer != l.wv->buffer ||
+            l.wq->nb[1] != ggml_row_size(l.wq->type, l.wq->ne[0]) ||
+            l.wk->nb[1] != ggml_row_size(l.wk->type, l.wk->ne[0]) ||
+            l.wv->nb[1] != ggml_row_size(l.wv->type, l.wv->ne[0])) {
+            continue;
+        }
+        const char * q = (const char *) l.wq->data;
+        const char * k = (const char *) l.wk->data;
+        const char * v = (const char *) l.wv->data;
+        if (q == nullptr || k != q + ggml_nbytes(l.wq) || v != k + ggml_nbytes(l.wk)) {
+            continue;
+        }
+        ils.push_back(il);
+    }
+    if (ils.empty()) {
+        return;
+    }
+    ggml_init_params ip = { ggml_tensor_overhead() * (ils.size() + 1), nullptr, true };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    if (!ctx) {
+        LLAMA_LOG_WARN("%s: failed to create a context for the q | k | v aliases\n", __func__);
+        return;
+    }
+    for (int il : ils) {
+        auto & l = layers[il];
+        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), l.wq->type, l.wq->ne[0], l.wq->ne[1] + l.wk->ne[1] + l.wv->ne[1]);
+        ggml_format_name(t, "blk.%d.attn_qkv_alias.weight", il);
+        t->data   = l.wq->data;
+        t->buffer = l.wq->buffer;
+        l.wqkv_alias = t;
+    }
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>{});
+    LLAMA_LOG_INFO("%s: aliased attn_q | attn_k | attn_v of %zu KDA layers into one GEMV each (no copy; LLAMA_KDA_FUSED_QKV=0 disables)\n",
+            __func__, ils.size());
+}
+
+// TASKS #164 L7.4a: stack ssm_f_a (head_dim rows), ssm_g_a (head_dim rows) and ssm_beta (n_head rows) - three GEMVs on
+// the same input in every KDA layer - into one tensor per layer, allocated next to the originals (same buffer type) and
+// filled by copying the rows. Decode then runs one GEMV and views the three slices. Row r of the stacked tensor is the
+// same row of the same type as before, so each output element is the same dot product: bit-identical by construction.
+// LLAMA_KDA_FUSED_GATE_PROJ=0 disables (the builder falls back to the three GEMVs).
+void llama_model::merge_kda_gate_projections() {
+    {
+        const char * env = getenv("LLAMA_KDA_FUSED_GATE_PROJ");
+        if (env != nullptr && atoi(env) == 0) {
+            return;
+        }
+    }
+
+    std::map<ggml_backend_buffer_type_t, std::vector<int>> by_buft;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        const auto & l = layers[il];
+        if (!l.ssm_f_a || !l.ssm_g_a || !l.ssm_beta) {
+            continue;
+        }
+        if (l.ssm_f_a->type != l.ssm_g_a->type || l.ssm_f_a->type != l.ssm_beta->type ||
+            l.ssm_f_a->ne[0] != l.ssm_g_a->ne[0] || l.ssm_f_a->ne[0] != l.ssm_beta->ne[0] ||
+            !ggml_is_contiguous(l.ssm_f_a) || !ggml_is_contiguous(l.ssm_g_a) || !ggml_is_contiguous(l.ssm_beta) ||
+            l.ssm_f_a->buffer == nullptr || l.ssm_g_a->buffer == nullptr || l.ssm_beta->buffer == nullptr) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(l.ssm_f_a->buffer);
+        if (buft != ggml_backend_buffer_get_type(l.ssm_g_a->buffer) || buft != ggml_backend_buffer_get_type(l.ssm_beta->buffer)) {
+            continue;
+        }
+        by_buft[buft].push_back(il);
+    }
+    if (by_buft.empty()) {
+        return;
+    }
+
+    size_t total_bytes = 0;
+    int    n_merged    = 0;
+    for (auto & [buft, ils] : by_buft) {
+        ggml_init_params ip = { ggml_tensor_overhead() * (ils.size() + 1), nullptr, true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        if (!ctx) {
+            LLAMA_LOG_WARN("%s: failed to create a context for the stacked KDA gate projections\n", __func__);
+            return;
+        }
+        for (int il : ils) {
+            auto & l = layers[il];
+            const int64_t rows = l.ssm_f_a->ne[1] + l.ssm_g_a->ne[1] + l.ssm_beta->ne[1];
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), l.ssm_f_a->type, l.ssm_f_a->ne[0], rows);
+            ggml_format_name(t, "blk.%d.ssm_fgb.weight", il);
+            l.ssm_fgb = t;
+        }
+        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: failed to allocate the stacked KDA gate projections on %s - keeping the separate GEMVs\n",
+                    __func__, ggml_backend_buft_name(buft));
+            for (int il : ils) {
+                layers[il].ssm_fgb = nullptr;
+            }
+            continue;
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<uint8_t> tmp;
+        for (int il : ils) {
+            auto & l = layers[il];
+            size_t off = 0;
+            for (ggml_tensor * src : { l.ssm_f_a, l.ssm_g_a, l.ssm_beta }) {
+                const size_t nb = ggml_nbytes(src);
+                tmp.resize(nb);
+                ggml_backend_tensor_get(src, tmp.data(), 0, nb);
+                ggml_backend_tensor_set(l.ssm_fgb, tmp.data(), off, nb);
+                off += nb;
+            }
+            GGML_ASSERT(off == ggml_nbytes(l.ssm_fgb));
+            n_merged++;
+        }
+        total_bytes += ggml_backend_buffer_get_size(buf.get());
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(std::move(buf));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    }
+    LLAMA_LOG_INFO("%s: stacked the KDA gate projections (f_a | g_a | beta) of %d layers into %.1f MiB (LLAMA_KDA_FUSED_GATE_PROJ=0 disables)\n",
+            __func__, n_merged, total_bytes / 1024.0 / 1024.0);
 }
 
 // total physical RAM of the host (0 if unknown)

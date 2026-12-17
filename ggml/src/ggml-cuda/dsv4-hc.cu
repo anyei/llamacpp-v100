@@ -47,7 +47,8 @@ static __global__ void dsv4_hc_comb_f32(
         int64_t sd1,
         int64_t sd2,
         float eps,
-        int32_t n_iter) {
+        int32_t n_iter,
+        int32_t with_gates) {
     constexpr int comb_offset = 2*DSV4_HC;
 
     ggml_cuda_pdl_lc();
@@ -58,6 +59,25 @@ static __global__ void dsv4_hc_comb_f32(
     }
 
     ggml_cuda_pdl_sync();
+
+    // TASKS #164 L7.7a: the pre / post gates, with the stand-alone kernels' float steps (mul, add, sigmoid, fma)
+    if (with_gates) {
+        const float scale_pre  = scale[0*ss0];
+        const float scale_post = scale[1*ss0];
+        for (int idst = 0; idst < DSV4_HC; ++idst) {
+            float v = __fmul_rn(mixes[idst*sm0 + it*sm1], scale_pre);
+            v = __fadd_rn(v, base[idst*sb0]);
+            v = 1.0f / (1.0f + expf(-v));
+            v = __fmaf_rn(1.0f, v, eps);
+            dst[idst*sd0 + DSV4_HC*sd1 + it*sd2] = v;
+
+            float w = __fmul_rn(mixes[(DSV4_HC + idst)*sm0 + it*sm1], scale_post);
+            w = __fadd_rn(w, base[(DSV4_HC + idst)*sb0]);
+            w = 1.0f / (1.0f + expf(-w));
+            w = __fmaf_rn(2.0f, w, 0.0f);
+            dst[idst*sd0 + (DSV4_HC + 1)*sd1 + it*sd2] = w;
+        }
+    }
 
     const float scale_comb = scale[2*ss0];
     float comb[DSV4_HC*DSV4_HC];
@@ -193,9 +213,11 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     constexpr int64_t hc_mix_dim = (2 + DSV4_HC)*DSV4_HC;
 
+    const int32_t with_gates = ggml_get_op_params_i32(dst, 2);
+
     GGML_ASSERT(mixes->ne[0] == hc_mix_dim);
     GGML_ASSERT(dst->ne[0] == DSV4_HC);
-    GGML_ASSERT(dst->ne[1] == DSV4_HC);
+    GGML_ASSERT(dst->ne[1] == (with_gates ? DSV4_HC + 2 : DSV4_HC));
     GGML_ASSERT(dst->ne[2] == mixes->ne[1]);
     GGML_ASSERT(scale->ne[0] >= 3);
     GGML_ASSERT(base->ne[0] == hc_mix_dim);
@@ -221,7 +243,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbs0 / sizeof(float),
             nbb0 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
-            eps, n_iter);
+            eps, n_iter, with_gates);
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

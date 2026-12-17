@@ -644,3 +644,129 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
 }
+
+/* TASKS #164 L7.2: fused element-wise chain */
+
+bool ggml_cuda_ew_chain_supports_unary(ggml_unary_op op) {
+    switch (op) {
+        case GGML_UNARY_OP_ABS:
+        case GGML_UNARY_OP_SGN:
+        case GGML_UNARY_OP_NEG:
+        case GGML_UNARY_OP_STEP:
+        case GGML_UNARY_OP_TANH:
+        case GGML_UNARY_OP_ELU:
+        case GGML_UNARY_OP_RELU:
+        case GGML_UNARY_OP_SIGMOID:
+        case GGML_UNARY_OP_GELU:
+        case GGML_UNARY_OP_GELU_QUICK:
+        case GGML_UNARY_OP_GELU_ERF:
+        case GGML_UNARY_OP_SILU:
+        case GGML_UNARY_OP_HARDSWISH:
+        case GGML_UNARY_OP_HARDSIGMOID:
+        case GGML_UNARY_OP_EXP:
+        case GGML_UNARY_OP_SOFTPLUS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// the same op_* device functions as unary_op_kernel, so a fused unary is bit-identical to the stand-alone kernel
+static __device__ __forceinline__ float ggml_cuda_ew_unary(const int32_t op, const float x) {
+    switch (op) {
+        case GGML_UNARY_OP_ABS:         return op_abs(x);
+        case GGML_UNARY_OP_SGN:         return op_sgn(x);
+        case GGML_UNARY_OP_NEG:         return op_neg(x);
+        case GGML_UNARY_OP_STEP:        return op_step(x);
+        case GGML_UNARY_OP_TANH:        return op_tanh(x);
+        case GGML_UNARY_OP_ELU:         return op_elu(x);
+        case GGML_UNARY_OP_RELU:        return op_relu(x);
+        case GGML_UNARY_OP_SIGMOID:     return op_sigmoid(x);
+        case GGML_UNARY_OP_GELU:        return op_gelu(x);
+        case GGML_UNARY_OP_GELU_QUICK:  return op_gelu_quick(x);
+        case GGML_UNARY_OP_GELU_ERF:    return op_gelu_erf(x);
+        case GGML_UNARY_OP_SILU:        return op_silu(x);
+        case GGML_UNARY_OP_HARDSWISH:   return op_hardswish(x);
+        case GGML_UNARY_OP_HARDSIGMOID: return op_hardsigmoid(x);
+        case GGML_UNARY_OP_EXP:         return op_exp(x);
+        case GGML_UNARY_OP_SOFTPLUS:    return op_softplus(x);
+        default:                        return x;
+    }
+}
+
+// one thread per output element; the op list is walked with a static index (unrolled) so the parameter struct stays
+// in the constant bank, the index math is 32-bit (the matcher refuses tensors of 2^31 elements or more)
+static __global__ void __launch_bounds__(CUDA_NEG_BLOCK_SIZE) k_ew_chain(const ggml_cuda_ew_chain c, const uint32_t n) {
+    ggml_cuda_pdl_lc();
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const uint32_t i0 = idx % c.ne[0];
+    uint32_t       r  = idx / c.ne[0];
+    const uint32_t i1 = r % c.ne[1];
+    r /= c.ne[1];
+    const uint32_t i2 = r % c.ne[2];
+    const uint32_t i3 = r / c.ne[2];
+
+    float v = c.src0[i0 * c.nb0[0] + i1 * c.nb0[1] + i2 * c.nb0[2] + i3 * c.nb0[3]];
+
+#pragma unroll
+    for (int k = 0; k < GGML_CUDA_EW_CHAIN_MAX_OPS; ++k) {
+        if (k >= c.n_ops) {
+            break;
+        }
+        const ggml_cuda_ew_op & o = c.ops[k];
+        switch (o.kind) {
+            case GGML_CUDA_EW_ADD:
+            case GGML_CUDA_EW_SUB:
+            case GGML_CUDA_EW_MUL:
+            case GGML_CUDA_EW_DIV: {
+                float y;
+                if (o.mode == 1) {
+                    y = o.src1[0];
+                } else if (o.mode == 2) {
+                    y = o.src1[idx];
+                } else {
+                    y = o.src1[(i0 % o.ne1[0]) * o.nb1[0] + (i1 % o.ne1[1]) * o.nb1[1] + (i2 % o.ne1[2]) * o.nb1[2] + (i3 % o.ne1[3]) * o.nb1[3]];
+                }
+                // __f*_rn: never contracted into an FMA with a neighbouring op - the stand-alone kernels cannot be either
+                if (o.kind == GGML_CUDA_EW_ADD) {
+                    v = __fadd_rn(v, y);
+                } else if (o.kind == GGML_CUDA_EW_SUB) {
+                    v = __fsub_rn(v, y);
+                } else if (o.kind == GGML_CUDA_EW_MUL) {
+                    v = __fmul_rn(v, y);
+                } else {
+                    v = v / y; // the same expression as op_div, built with the same flags
+                }
+            } break;
+            case GGML_CUDA_EW_SCALE:
+                v = __fmaf_rn(o.p0, v, o.p1); // == the FMA scale_f32 compiles "scale * x + bias" to
+                break;
+            case GGML_CUDA_EW_CLAMP:
+                v = fminf(fmaxf(v, o.p0), o.p1); // == op_clamp
+                break;
+            case GGML_CUDA_EW_UNARY:
+                v = ggml_cuda_ew_unary(o.unary, v);
+                break;
+            default:
+                break;
+        }
+    }
+
+    c.dst[idx] = v;
+}
+
+void ggml_cuda_op_ew_chain(ggml_backend_cuda_context & ctx, const ggml_cuda_ew_chain & chain, int64_t n_elements) {
+    GGML_ASSERT(chain.n_ops >= 1 && chain.n_ops <= GGML_CUDA_EW_CHAIN_MAX_OPS);
+    GGML_ASSERT(n_elements > 0 && n_elements < (int64_t) INT32_MAX);
+    const int      block = CUDA_NEG_BLOCK_SIZE;
+    const uint32_t n     = (uint32_t) n_elements;
+    const uint32_t grid  = (n + block - 1) / block;
+    const ggml_cuda_kernel_launch_params launch_params = { dim3(grid), dim3(block), 0, ctx.stream() };
+    ggml_cuda_kernel_launch(k_ew_chain, launch_params, chain, n);
+}
+

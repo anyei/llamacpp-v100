@@ -524,6 +524,13 @@ struct llama_layer {
     struct ggml_tensor * ssm_g_a    = nullptr;
     struct ggml_tensor * ssm_g_b    = nullptr;
     struct ggml_tensor * ssm_o_norm = nullptr;
+    // TASKS #164 L7.4a: ssm_f_a | ssm_g_a | ssm_beta stacked into one [n_embd, 2*head_dim + n_head] tensor at load (decode
+    // runs one GEMV for the three gate projections; rows are the same dot products, so the result is bit-identical)
+    struct ggml_tensor * ssm_fgb    = nullptr;
+
+    // TASKS #164 L7.5b: when attn_q | attn_k | attn_v were loaded back to back in one buffer, a tensor that aliases the
+    // three (no copy); decode runs one GEMV over it and views the slices (same rows, same kernel -> bit-identical)
+    struct ggml_tensor * wqkv_alias = nullptr;
 
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
@@ -763,6 +770,12 @@ struct llama_model {
     virtual bool load_tensors(llama_model_loader & ml) = 0; // returns false if cancelled by progress_callback
     // TASKS #164 S7.1: GGML_CUDA_REGISTER_HOST - page-lock host-resident weight buffers for DMA uploads
     void pin_host_weight_buffers();
+
+    // TASKS #164 L7.4a: build the stacked KDA gate projections (ssm_fgb) after the weights are loaded
+    void merge_kda_gate_projections();
+
+    // TASKS #164 L7.5b: alias the adjacent attn_q | attn_k | attn_v of the KDA layers (wqkv_alias) after the weights are loaded
+    void alias_kda_qkv_projections();
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;

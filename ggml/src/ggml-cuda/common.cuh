@@ -1543,6 +1543,12 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_scale = nullptr;
     const ggml_tensor * gate_scale = nullptr;
     ggml_glu_op glu_op;
+    // TASKS #164 L7.3: CLAMP on the gate and on the up lane before the GLU (the swiglu limit of GLM / DeepSeek-V4)
+    bool  clamp    = false;
+    float gate_min = -INFINITY;
+    float gate_max =  INFINITY;
+    float x_min    = -INFINITY;
+    float x_max    =  INFINITY;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1551,6 +1557,11 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;
+    bool  clamp    = false;
+    float gate_min = -INFINITY;
+    float gate_max =  INFINITY;
+    float x_min    = -INFINITY;
+    float x_max    =  INFINITY;
 };
 
 struct ggml_cuda_kernel_launch_params {
