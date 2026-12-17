@@ -739,3 +739,93 @@ Kepler image after it. Roll + saved-config `LLAMA_QSA_BLOCK_TOPK=1` = the user's
 **ROLLED (2026-10-01 ~17:50, user: "Roll 7.3 now"):** X99 launcher `1300d2bef-156p3` (`:latest`), saved Flash-Next config
 gateOn += `LLAMA_QSA_BLOCK_TOPK=1` (backup `wizard-configs.json.bak-20261001-qsa`); K80 launcher `1300d2bef-156p3-kepler`
 (`:kepler`); both verified; old tags 063bdc2a0-db / e117ee884-widefix-kepler removed locally (registry keeps them).
+
+## 10. TASKS #158: QSA selection with several conversations in one KV stream (analysis + implementation plan, 2026-10-02)
+
+**Symptom (production, X99, image 156p4, block mode on, 4 slots sharing one 32k KV stream):** after a long session on one
+slot (30k tokens) and requests on other slots while it stayed cached, every request had 0 % MTP draft acceptance,
+~19 t/s and garbage thinking (TASKS #158 has the log).
+
+**Root cause.** `set_input_qsa` builds one position -> cell map per KV stream (`blk_cells`, `blk_cells_x`, `filled[b]`,
+`cell_blk`) from every non-empty cell, with no sequence check. With `kv_unified` (the server default with -np auto) all
+slots share stream 0, so two conversations that both hold positions 0..N write over each other's map entries:
+- block mode (7.3): `filled[b]` counts both conversations (2r), so the bias `filled[b] == r` drops every overlapping
+  block; `blk_cells_x` / `tail_idx` can name the other conversation's cells, which the attention mask then hides -> the
+  query keeps almost none of its own context. Catastrophic.
+- cell mode: the pooled block keys (`blk_cells` -> pool) mix the two conversations' indexer keys, so the block scores
+  are wrong where positions overlap; the per-cell attention mask before the top-k still keeps the selection inside the
+  query's own cells. Wrong ranking, no foreign cells - a milder error that predates #156.
+The 7.3 gates all ran `-np 1` (one sequence), which cannot show either.
+
+**Verified in the code (2026-10-02, second pass at the user's request):**
+1. `set_input_qsa` (`src/llama-memory-hybrid-idx.cpp`, the cell scan before the per-row loop) maps position -> cell per
+   STREAM from every non-empty cell, with no `seq_has` check; its own comment assumes one conversation per stream
+   ("one pass per stream: cell j is a different token in each").
+2. A unified cache has one stream (`llama-kv-cache.cpp:83`, `n_stream(unified ? 1 : n_seq_max)`) and `get_cells(seq)`
+   returns `v_cells[seq_to_stream[seq]]` (1367-1370): every conversation sees the same shared cell array.
+3. The wizard emits `-np` only when more than one slot is picked (`S.np>1 ? -np ${S.np} : ""` in wizard.html), so
+   "1 slot" leaves the server default (-np auto = 4 slots, unified KV). That is how production got 4 shared slots.
+4. The attention mask hides other conversations' cells (`if (!cells.seq_has(j, seq_id)) goto skip;`, ~1815).
+5. Cell mode adds that mask to every cell's score BEFORE its top-k (`qwen4exp.cpp`, `expanded + kq_mask`), so it can only
+   pick the query's own visible cells; only the ranking uses the mixed block keys. Block mode ranks blocks first
+   (bias `filled[b] == r`), expands them through the shared map and applies the mask only afterwards.
+6. There is no dense shortcut: selection runs at every length and only drops blocks once n_blocks > top_k / r = 512,
+   i.e. once the SHARED cache holds more than ~2k cells - why every short test passed.
+7. The MTP drafter attends dense (`qwen4exp.cpp:808`): the 0 % acceptance is the target's garbage, not a broken draft.
+8. A unified-cache ubatch can hold several conversations (`init_batch`: `split_equal(n_ubatch, !unified, ...)`), and the
+   server shares cells between conversations (`copy_state_to` -> `seq_cp` for n > 1 sampling, `server-context.cpp:880`;
+   spec-tree branches, :658). A fix has to cover both.
+9. Precedent: the fork's MSA sparse path needs the same "one conversation per stream" invariant and enforces it only
+   for separate streams (`msa_strict_slots = (n_stream == n_seq_max)`, `llama-kv-cache.cpp:262`).
+
+**Fix options:**
+- A. Per-conversation block slots in `set_input_qsa` (the first design): the n_blocks axis becomes a list of slots, one
+  block of one conversation each; shared cells need de-duplication; a small n_blocks pad. Keeps several slots in one
+  ubatch. Most code; the slot assignment and the shared-cell cases are where bugs would hide.
+- B. One conversation per ubatch for this memory when the cache is unified (a one-set limit in `split_equal`, keeping the
+  MTP-rollback tail rule) + `set_input_qsa` filters the cells by that conversation (`seq_has`). Shared cells come for
+  free (a copied prefix carries the conversation's id), a single conversation fills the inputs exactly as today, no
+  graph change. Cost: slots decoding at the same moment no longer share one ubatch (one per conversation).
+- C. Guard only: block mode only where one conversation per stream is guaranteed (-np 1 or separate streams), else cell
+  mode, which keeps its milder ranking error. Smallest, not a fix.
+- D. Configuration: the wizard emits `-np 1` when 1 slot is picked (bug fix), and the Flash-Next config runs 1 slot -
+  one conversation, the full 32k for it. No engine change; complements A or B.
+Recommendation after the second pass: B + D (A only if several users must decode at the same moment).
+
+**User pick (2026-10-02): B.** Implementation (worktree `src-fu` first):
+1. `llama_batch_allocr::split_equal(n_ubatch, sequential, n_keep_tail, n_seqs_max = 0)` (`src/llama-batch.{h,cpp}`): stop
+   collecting sequence sets once `n_seqs_max` sets are in the ubatch (0 = unlimited, every other caller unchanged). The
+   expansion and the n_keep_tail (MTP rollback) rule already handle a single set.
+2. `llama_memory_hybrid_idx::init_batch` (only qwen4exp builds this memory, `llama-model.cpp:2701`): with a unified
+   cache pass `n_seqs_max = 1` -> every ubatch holds one conversation (one sequence set). Separate streams keep
+   today's split (each stream is one conversation already).
+3. `set_input_qsa`: the per-stream cell scan keeps only cells of the stream's conversation
+   (`cells.seq_has(j, seq_of_stream)`); a guard checks every row of the stream belongs to that conversation and aborts
+   with a message otherwise (it would mean the split limit was bypassed). Both modes read the filtered map, so the
+   block keys stop mixing conversations too.
+What it does NOT change: one conversation's inputs are bit-identical to today (no foreign cells to drop), the graph is
+unchanged, the decode-graph cache / reuse keys are unchanged. Cost: conversations decoding at the same moment take one
+ubatch each instead of sharing one.
+Gates: (a) single conversation, block + cell mode: logit-file sha identical to 156p4; (b) the bug reproduced on 156p4
+and gone on the fix: production flags with 4 slots, a long conversation (~20k, thinking) on one slot, then a second
+long one (~13k, thinking) on another - sequential and concurrent; acceptance, t/s, texts read; (c) one conversation
+block-mode speed at 28k unchanged; (d) the concurrent cost measured (2 conversations at once, before vs after).
+
+**Gates.** (a) One conversation: logit-file sha / KLD vs 156p4 in both modes (exact or ~0; the pad changes the
+score matmul's width, so rounding may move). (b) The failure, reproduced first on 156p4 and then on the fix: a serve
+with the production flags and 4 slots, conversation A ~20k tokens on one slot, then conversation B ~13k tokens with
+thinking on another (sequential, then concurrent): draft acceptance, decode t/s, texts read, block and cell mode.
+(c) 28k / ~95k speed of block mode (one conversation) unchanged. Worktree first; port and roll = user go.
+
+**Test result (2026-10-02 ~02:30, `bench158/g158.sh`, bins-fu19 vs the production binary):** (a) one conversation bit-identical in
+both modes; (b) sequential conversations identical on both builds - the server parks idle slots in its RAM prompt cache and
+clears them from the GPU cache, so they never share it; two conversations decoding at the same time broke the production
+build (conversation C never saw the question at the end of its own prompt, 36 % draft acceptance) and are correct on the fix
+(C answers, 61 %). Correction to the analysis above: the trigger is concurrency (one ubatch, one stream), not cached idle
+conversations. A conversation computed with the wrong selection keeps the wrong KV / recurrent state, and the RAM prompt cache
+restores it on retries. Cost: two simultaneous decodes 31.3 / 27.3 -> 27.3 / 22.8 t/s.
+
+**Ported + rolled (2026-10-02 ~12:30):** official tree = the worktree change; official dev bins one-conversation shas identical
+(cell 7cecff57e793, block a526fca3336c); the 156p5 image's server: concurrent conversations correct (C 56 %, B2 66 %), sequential
+identical. X99 `1300d2bef-156p5`, K80 `1300d2bef-156p5-kepler`. G4 RPC loopback not run (vehicle deleted; the change is not on
+the RPC path).

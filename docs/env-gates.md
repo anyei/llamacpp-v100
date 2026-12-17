@@ -74,7 +74,7 @@ but `off` forces `--no-repack` (repacked bytes cannot be copied into slots). Ser
 | Env | Type | Default | Meaning |
 |---|---|---|---|
 | `LLAMA_ARG_MOE_CACHE` | `off` / N / `auto` | off | (= `--moe-cache`) Slot budget: N MiB total, split evenly across the cached layers; `auto` = free VRAM minus the reserve. |
-| `LLAMA_MOE_CACHE_RESERVE_MB` | MiB | 3072 (+ draft model size + 512 when a draft model is configured) | VRAM kept free of the cache on its device; a fixed `--moe-cache N` above free-minus-reserve is CLAMPED with a warning, `auto` = free-minus-reserve. |
+| `LLAMA_MOE_CACHE_RESERVE_MB` | MiB | 3072 (+ draft model size + 512 when a draft model is configured) | VRAM kept free of the cache on its device; a fixed `--moe-cache N` above free-minus-reserve is CLAMPED with a warning, `auto` = free-minus-reserve. The default is too small once the budget hits the clamp (TASKS #159: a serve needs the draft's real buffers + ~3.5-3.75 GB while serving): Flash-Next at 131k = 10000 (-ub 4096, 4 slots) or 8500 (-ub 2048, `-np 1`). |
 | `LLAMA_MOE_CACHE_MAX_BATCH` | count | 8 | Nodes wider than this (prompt processing) stay on the stock path; MTP/ngram verify batches up to 8 use the cache. Values at or above `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) are clamped to one below it with a warning: the sched offloads the expert weights of such nodes to the GPU and its used-expert scan cannot see the cache's skip sentinels. |
 | `LLAMA_MOE_CACHE_INSERTS` | count | 2 | Max uploads scheduled per layer per decode step. |
 | `LLAMA_MOE_CACHE_STEP_MB` | MiB | 96 | Max upload bytes scheduled per decode step over all layers (PCIe share of the fill worker). |
@@ -394,14 +394,15 @@ Routed experts in host RAM (`-ncmoe 48`), a 15 GB VRAM expert cache, the MoE doo
 ```sh
 -e LLAMA_MOE_DOORBELL=1 -e GGML_SCHED_PREFILL_STREAM=1 -e LLAMA_QSA_BLOCK_TOPK=1 \
   ... -m qwen3.8-flash-next-00001-of-00002.gguf -ngl 99 -ncmoe 48 -c 32768 -fa on \
-  --moe-cache 15000 -t 40 -ub 4096 -b 4096 --cache-reuse 256 \
+  --moe-cache 12500 -t 40 -ub 4096 -b 4096 --cache-reuse 256 \
   --spec-type draft-mtp --model-draft mtp-Qwen3.8-Flash-Next-Mtp-Q8_0.gguf --n-gpu-layers-draft 99 \
   --spec-draft-device CUDA0 --spec-draft-n-max 3 --spec-draft-p-min 0.75
 ```
 
 CUDA graphs stay ON (default) since #156. Measured 2026-10-01 (image 1300d2bef-156p): 55.7 ms per MTP step (47.6 t/s
 mean over four prompts), 71.8 ms per step at 28k context, 107.8 ms at ~95k, ~334 t/s prefill
-(docs/strata-followups-plan.md 8.2). With `LLAMA_QSA_BLOCK_TOPK=1` (image 1300d2bef-156p3, in the saved config since
+(docs/strata-followups-plan.md 8.2; measured with `--moe-cache 15000`, which since 2026-10-01 is 12500 - with 15000 the
+V100 ran out of memory after the first long prompt, TASKS #157). With `LLAMA_QSA_BLOCK_TOPK=1` (image 1300d2bef-156p3, in the saved config since
 2026-10-01): 66.3 ms per step at 28k, 89.5 ms at ~95k (31.1 t/s), short prompts and prefill unchanged (plan 9.1).
 
 ### Qwen3.8-27B with a long context on one V100 (2026-09-30)

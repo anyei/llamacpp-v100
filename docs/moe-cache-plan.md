@@ -1,6 +1,6 @@
 # MoE expert cache (VRAM cache for CPU-resident experts) - investigation + proposal (TASKS #151)
 
-Status: **BUILT + ROLLED 2026-09-07 (sections 12.1-12.11); K80/Kepler battery 2026-09-27 found and FIXED the wide-node gather bug (section 12.12); V100 regate 2026-09-28 GREEN, image e117ee884-widefix, the V100 was never exposed (section 12.13); MAX_BATCH >= offload-width assert fixed by a clamp (12.14)**. Built on top (2026-09-30, TASKS #154): the MoE doorbell hands the cache's misses to a host executor without splitting the decode graph, and the prefill stream ring - `docs/strata-port-plan.md`. Originally: PROPOSAL 2026-09-07 (section 7 decision points). No code
+Status: **BUILT + ROLLED 2026-09-07 (sections 12.1-12.11); K80/Kepler battery 2026-09-27 found and FIXED the wide-node gather bug (section 12.12); V100 regate 2026-09-28 GREEN, image e117ee884-widefix, the V100 was never exposed (section 12.13); MAX_BATCH >= offload-width assert fixed by a clamp (12.14)**. **2026-10-02 (TASKS #159, section 13): the cache reserve is too small for what loads and allocates after the cache - a 131k context dies with CUDA out-of-memory on the first long prompt; works by config (`LLAMA_MOE_CACHE_RESERVE_MB`), code fixes filed as TASKS #160-#162, parked.** Built on top (2026-09-30, TASKS #154): the MoE doorbell hands the cache's misses to a host executor without splitting the decode graph, and the prefill stream ring - `docs/strata-port-plan.md`. Originally: PROPOSAL 2026-09-07 (section 7 decision points). No code
 written. Companion lanes: docs/ssd-streaming-plan.md (Task 15, the in-tree SSD tier + its
 single-GPU slot cache), docs/expert-profiling.md (#74 profiles = warm-start source),
 docs/expert-placement-plan.md (#75 skip sentinel + remap tables, reused here).
@@ -1051,3 +1051,168 @@ Saved wizard config: **id 55366197782 "GSQ-RCO 3.5bit: ncmoe48 + MoE cache 15000
 mmsmt doc is id 53382003705 (`Qwen3.8-27B-UD-Q4_K_XL`, gpu1 + MTP n-max 4 + T1 route, 56.9 t/s).
 Artifacts: X99 `/home/anyei/153-p0/probe-gsq-{rep1,rep2,n4-rep1,n4-rep2}.json`,
 `probes-gsq-exact.json`.
+
+## 13. TASKS #159: the VRAM budget at large contexts - Flash-Next at -c 131072 dies with CUDA out-of-memory (analysis + fix options, 2026-10-02)
+
+Status: **cause found and reproduced; the fix mechanism is proven by configuration (13.4, 13.7); the code fixes of 13.6
+are filed as TASKS #160 (option 1), #161 (option 2), #162 (option 3) and parked by the user (2026-10-02). No code changed.**
+
+### 13.1 Symptom
+
+Production X99, image `1300d2bef-156p5`, 2026-10-02: the saved Flash-Next config was loaded with the context raised
+from 32768 to 131072 (`-ngl 99 -ncmoe 48 -c 131072 -fa on --moe-cache 12500 -t 40 -ub/-b 4096`, MTP Q8_0 head n-max 3
+on CUDA0, wizard "1 slot" = the server default of 4 slots). Load line: `MoE cache budget 12500 MiB exceeds free 14264
+MiB - reserve 7528 MiB: clamped to 6736 MiB`. First serve: a 130-token prompt and 73,757 generated tokens went fine
+(36.3 t/s); the next request (a new slot) died 1.7 s in. The launcher reloaded the model; the first request died 11.7 s
+in. Both: `CUDA error: out of memory ... in function alloc at ggml-cuda.cu:622 / cuMemCreate(&handle, reserve_size,
+&prop, 0)`, instance exit 1 (the model is gone until someone loads it again).
+
+### 13.2 Where it dies
+
+Frames resolved against the image's `libggml-cuda.so` (not stripped): `ggml_backend_cuda_graph_compute` ->
+`ggml_cuda_mul_mat_id` +0x469 -> `ggml_cuda_pool_vmm::alloc`. The call is the second scratch allocation of the generic
+expert path, `src1_sorted` (`ggml-cuda.cu:2035`) = tokens x n_expert_used x n_embd x 4 bytes: 400 MiB for a 4096-token
+ubatch, plus `dst_sorted` (tokens x n_expert_used x n_ff_exp x 4 = 100 MiB). A V100 takes this path for every ubatch of
+160 tokens or more (`mmq.cu:336`). The scratch pool belongs to one CUDA backend instance - the main context and the
+MTP draft context each have their own (`common.cuh:1523`) - it grows on demand, never shrinks, and a growth that
+fails aborts the process (`CU_CHECK`, `ggml-cuda.cu:622`). Crash 1 was the main context's pool (it had only seen a
+126-token prompt before), crash 2 the draft context's (`common_speculative_impl_draft_mtp::process`).
+
+### 13.3 Root cause: the cache reserve is a fixed guess, and it is too small
+
+The expert cache is sized once, at load, right after the main model's weights, KV and compute buffers are allocated
+(`llama-context.cpp:863-890`): budget = min(asked, free - reserve) (`llama-moe-cache.cpp:88-110`). Everything that is
+allocated later has to fit in the reserve. The reserve is `3072 + the draft model's FILE size + 512` MiB
+(`common.cpp:1688`) = 7,528 here. It was sized on 2026-09-07 (12.11). Since then the serve gained -ub 4096 (bigger
+scratch pools and compute buffers), the prefill ring, the decode-graph cache and CUDA graphs; none of them was added to
+the reserve.
+
+VRAM account, production flags, measured (`bench159`, `-lv 4`, nvidia-smi at 4 Hz), MiB:
+
+| item | 32k | 131k | allocated |
+|---|---|---|---|
+| CUDA runtime | 286 | 286 | load |
+| dense weights (the routed experts stay in RAM) | 4,380 | 4,380 | load |
+| KV, attention + indexer | 768 + 288 | 3,072 + 1,152 | load |
+| recurrent state, 4 slots x 4 rows (`llama-memory-recurrent.cpp:101`) | 1,801 | 1,801 | load |
+| main compute buffer (follows context x ubatch) | 2,605 | 7,533 | load |
+| **free when the cache is sized** | **22,362** | **14,264** | |
+| expert cache, 12,500 asked | 12,562 | 6,759 (clamped) | load |
+| MTP draft: weights + KV + compute | 3,290 + 64 + 1,140 = 4,494 | 3,290 + 256 + 1,856 = 5,402 | load, after the cache |
+| **used after load** | 27,312 | 30,560 | |
+| **free after load** (of 32,494) | 5,182 | 1,934 | |
+| taken while serving (below) | 3,330 | 3,382 or more | first requests |
+| left | 1,852 | **-1,448 = out of memory** | |
+
+Taken while serving, none of it in the reserve formula (run `fixres`, 131k, -ub 4096):
+- the prefill ring: 3 slots x 343 MiB = 1,029 (+47), at the first ubatch of 1024 tokens or more (`pstream_prepare`,
+  `ggml-backend.cpp:1701`; it falls back if it cannot allocate, :1769);
+- the main context's scratch pool: ubatch x n_expert_used x (n_embd + n_ff_exp) x 4 bytes = 4096 x 10 x 3200 x 4 =
+  500 (237 measured for a 1945-token ubatch = the same formula);
+- the draft context's scratch pool: the same 500;
+- decode-graph cache buffers: one scheduler and one compute buffer per small-batch shape, up to 4 per context
+  (`llama-context.h:400`, `llama-context.cpp:1847`): 330-370 each on the main context, the draft context's are small
+  (40-70); 1,262 after six short requests, 1,340 + 270 when all four are in use (run `tuned`);
+- CUDA graphs and growth at depth: ~50-100 (a 99,636-token prompt added 48).
+Total 3,382 in `fixres` (three big decode buffers), bound ~3,750 with four; 3,330 at 32k (#157's `cmp` run).
+
+So after the cache is sized, 5,402 (draft) + ~240 (the cache's padding slab and tables, the second CUDA context) +
+3,400-3,750 (serving) = 9,000-9,400 MiB still has to come, and the reserve holds 7,528. Two errors: the draft is
+costed by its file size (3,944 + 512 = 4,456) while it really takes 5,402 at 131k (its KV and compute buffer grow
+with the context; the server measures exactly this number before it loads anything, `server-context.cpp:2205-2258`:
+`[spec] estimated memory usage of draft model is 5401.72 MiB`, but only the fit uses it), and the 3,072 for serving
+is ~500 short even at 32k.
+
+Why 32k works: 12,500 is less than the clamp would allow there (22,362 - 7,528 = 14,834), so 2,334 MiB stay free by
+accident - #157's fix (15000 -> 12500) was exactly that. At 131k the bigger KV and compute buffers leave 14,264 free,
+the clamp cuts the cache to 6,736, and the server is left with exactly the reserve.
+
+Why "the request is smaller than the context" does not matter: the context's memory (KV, 4.2 GB) is allocated in full
+at load. What runs out is scratch memory that is first requested when a long prompt is processed. Crash 2 happened in
+the first 4096 tokens of the prompt.
+
+Same root cause as #157 (reserve too small); that task ended with a config-only fix for the 32k shape.
+
+### 13.4 Reproduction and proof (X99, test container `b159`, production flags and env, 2026-10-02 15:44-16:35)
+
+| run | shape | result |
+|---|---|---|
+| `repro` | production: 131k, -ub 4096, 4 slots, cache 12500 (clamped 6,736) | loaded 30,560; a 65-token chat OK (31,016); a 6,083-token prompt: ring +1,074, main pool +200, then the draft's `src1_sorted` with 162 MiB free -> the production crash, same frames |
+| `acct` | the same with `--moe-cache 2000` | 5/5 OK including a 99,636-token prompt (252.6 t/s); loaded 25,856, peak 28,588 |
+| `fixres` | production + `LLAMA_MOE_CACHE_RESERVE_MB=9600` -> cache 4,702 | 12/12 OK: 99,636-token prompt (253.6 t/s), a 24,063-token one on another slot (320.3 t/s), 6k prompts 265-274 t/s; loaded 28,530, peak 31,912 (582 free), 0 out-of-memory lines; decode dec0/1/2/5 = 45.8 / 37.9 / 31.9 / 35.7 t/s (mean 37.8), 71.7-74.3 ms per MTP step; 27.5 t/s at 100k depth |
+| `tuned` | 131k, -ub 2048, `-np 1`, `LLAMA_MOE_CACHE_RESERVE_MB=8100` -> cache 11,203 | 12/12 OK: 99,636-token prompt (174.0 t/s), 24,021 (202.7), 6k prompts 190-213 t/s; loaded 29,040, peak 32,232 (262 free - the fourth decode buffer came with the last request), 0 out-of-memory lines; decode 55.6 / 43.0 / 38.2 / 39.4 t/s (mean 44.1), 59.0-60.9 ms per step; 29.6 t/s at 100k depth |
+
+Reference, 32k production (#157 `cmp` ref, 156p4): 56.9 / 47.3 / 36.3 / 40.7 t/s (mean 45.3), 57.6-58.8 ms per step,
+prefill 333.6 t/s. All outputs read: coherent, on topic (code, the V8 text, the 1929 crash, the haiku, `391`).
+
+Free VRAM when the cache is sized, and the draft's measured need, per shape (load-only probes `p-*`):
+
+| shape | free | recurrent state | main compute | draft (weights + KV + compute) |
+|---|---|---|---|---|
+| 131k, -ub 4096, 4 slots (the crashed shape) | 14,264 | 1,801 | 7,533 | 5,402 |
+| 131k, -ub 4096, 1 slot | 15,614 | 450 | 7,533 | 5,402 |
+| 131k, -ub 2048, 4 slots | 17,920 | 1,801 | 3,879 | 4,474 |
+| 131k, -ub 2048, 1 slot | 19,270 | 450 | 3,879 | 4,474 |
+| 131k, -ub 1024, 1 slot | 21,096 | 450 | 2,052 | 4,010 |
+| 32k, -ub 4096, 4 slots (production) | 22,362 | 1,801 | 2,605 | 4,494 |
+| 32k, -ub 4096, 1 slot | 23,712 | 450 | 2,605 | 4,494 |
+
+One slot instead of four frees 1,350 MiB at any context (the wizard never passes `-np` for "1 slot", wizard.html:1503;
+the server default is 4, server.cpp:156). -ub 2048 at 131k frees 4,582 MiB (compute 3,654 + draft compute 928) and
+halves the two scratch pools.
+
+### 13.5 Configuration that works today (no code)
+
+The env gate `LLAMA_MOE_CACHE_RESERVE_MB` (wizard gate list, "MoE expert cache") replaces the guessed reserve:
+- keep -ub 4096 and 4 slots: reserve 10000 -> cache ~4.3 GB. Decode ~17 % slower than 32k (cache 4.7 GB measured:
+  37.8 vs 45.3 t/s), long prompts 254-274 t/s.
+- -ub/-b 2048 + `--parallel 1` (wizard flag panel) + reserve 8500 -> cache ~10.8 GB. Decode at the 32k speed (cache
+  11.2 GB measured: 44.1 t/s, 59.9 ms per step), long prompts 174-213 t/s (-ub 4096: 254-274).
+Both values confirmed in 13.7 (13/13 requests each, ~1 GB free at the peak).
+
+### 13.6 Fix options (code; the user picks)
+
+1. **An honest reserve.** reserve = what the draft really takes + what serving takes, computed instead of guessed:
+   the draft from the server's own measurement (`server-context.cpp:2205-2258`, today only fed to the fit), the ring
+   (slots x the largest host expert tensor, when the prefill stream is on and the ubatch reaches its minimum), two
+   scratch pools (ubatch x n_expert_used x (n_embd + n_ff_exp) x 4 bytes; one without a draft model), the decode
+   buffers (4 x the size of a small graph's buffer, taken from a no-alloc reserve), ~750 MiB for CUDA graphs, the
+   second CUDA context and a cushion; the cache's padding slab counts inside its own budget. One log line with
+   the breakdown at load, a WARN with the reason when the asked budget is cut. `LLAMA_MOE_CACHE_RESERVE_MB` and the
+   params field keep overriding the total. Effect: any context / ubatch / draft loads safely, the cache is simply
+   smaller when memory is short; `--moe-cache auto` becomes "the biggest safe cache". 32k production does not change
+   (22,362 - ~8,800 = ~13,550 > 12,500 asked); the crashed shape gets ~4.5 GB of cache. Small: common.cpp, server-context.cpp, llama-context.cpp /
+   llama-moe-cache.cpp, llama.h (one field). Weakness: a formula has to follow future features that allocate late -
+   the log line and option 2 are the answer to that.
+2. **Fail the request, not the server.** A scratch allocation that fails while serving returns an error for that
+   request and the model stays loaded. The pieces exist: `ggml_cuda_error` throws instead of aborting inside a
+   containment scope (`ggml-cuda.cu:105-139`, used by the RPC worker), `llama_context::decode` already removes a failed
+   ubatch and returns -2 / -3 (`llama-context.cpp:2433-2461`), the server answers "Compute error" and keeps running
+   (`server-context.cpp:5208-5239`). Missing: the scope and a catch around the graph compute
+   (`llama-context.cpp:3077`), ending a CUDA graph capture that was in flight, resetting the prefill ring's pending
+   copies, and the draft path, which throws on a failed batch (`server-context.cpp:5319-5323`, "TODO: handle error").
+   Medium; needs a fault-injection gate (force the Nth pool growth to fail, then check the next request).
+3. **Wizard: pass `-np 1` when one slot is picked** (wizard.html:1503; #158's option D). 1,350 MiB back on this model
+   at any context, and one conversation at a time. Tiny.
+4. Allocate everything at load (ring, pools, decode buffers) before the cache is sized. The most robust against
+   formula drift, but it needs new backend entry points in files shared with upstream (ggml-backend.cpp, ggml-cuda.cu)
+   and the decode buffers' shapes are not known at load. Not recommended as the first step.
+
+Recommendation: 1 + 3 now, 2 as the safety net after. Filed 2026-10-02 as TASKS #160 (1), #161 (2), #162 (3); 4 not filed. Gates for 1: (a) the 32k production config loads the same cache
+(12,562 MiB of slots) and the same speed; (b) the crashed shape passes the `bench159` sequence with no env, including
+the 99,636-token prompt; (c) `--moe-cache auto` at 32k and 131k passes it; (d) the -ub 2048 / 1 slot shapes match the
+formula within the cushion; (e) the K80 Ornith shape (no MoE cache) is untouched.
+
+### 13.7 Confirmation of the two config values (2026-10-02 16:25-16:33, `bench159/confirm.sh`)
+
+Sequence: dec0 x2, dec1, dec2, dec5, a short chat, 6,083 / 6,498 / 24,063-token prompts, then dec1, dec2 and the chat
+again (13 requests, no 100k prompt: 13.4 shows the peak comes from the decode buffers, not from depth).
+
+| run | shape | cache | loaded -> peak (free at peak) | decode dec0/1/2/5 | ms per MTP step | long prompts | result |
+|---|---|---|---|---|---|---|---|
+| `fix10k` | 131k, -ub 4096, 4 slots, reserve 10000 | 4,282 | 28,064 -> 31,394 (1,100) | 43.6 / 37.0 / 32.0 / 32.1 = 36.2 t/s | 72.6-74.4 | 265-320 t/s | 13/13, 0 out-of-memory lines |
+| `tuned85` | 131k, -ub 2048, `-np 1`, reserve 8500 | 10,790 | 28,656 -> 31,466 (1,028) | 55.4 / 46.1 / 35.2 / 39.7 = 44.1 t/s | 59.2-61.4 | 191-212 t/s | 13/13, 0 out-of-memory lines |
+
+Both ran with three big decode buffers; a fourth (seen in `tuned`) takes ~340 more and still leaves ~700 MiB. Scripts
+and logs: X99 `/home/anyei/bench159/` (`run159.sh`, `run159b.sh`, `probes.sh`, `confirm.sh`, `*.out`, `*.log`,
+`*.vram`). The launcher was not touched; Flash-Next is NOT loaded (it was down after the crash when the hunt started).

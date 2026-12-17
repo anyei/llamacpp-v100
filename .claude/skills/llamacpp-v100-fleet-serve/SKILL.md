@@ -49,9 +49,14 @@ mmap (NOT `--load-mode none`: -20% on the dual-socket host), and the wizard
 MTP-head template's `LLAMA_SPEC_DRAFT_NO_PAD=1` / `GGML_CUDA_DISABLE_GRAPHS=1`
 turned OFF (-25% with them). 28-39 t/s warm short prompts, 28.3 GiB at rest,
 acceptance 82-100%. Saved wizard config "Flash-Next ncmoe48 + MoE cache 15000
-+ MTP n3". **Budget rule**: 32k ctx -> 15000, 262k -> ~11000 (17000 OOMs the
-first long request); since image 58dacccec-151b an oversized N is clamped to
-free-minus-reserve with a WARN. Cache counters need `-lv 4` (or `-v`).
++ MTP n3". **Budget rule (2026-10-02, #157 / #159 - the 2026-09 rule "32k ->
+15000, 262k -> ~11000" predates -ub 4096, the prefill ring and the decode-graph
+cache and OOMs)**: 32k -> `--moe-cache 12500`; 131k -> the clamp's reserve is
+~1.5 GB short, set `LLAMA_MOE_CACHE_RESERVE_MB=10000` (-ub 4096, 4 slots, cache
+~4.3 GB, 36 t/s) or `8500` with `-ub/-b 2048 -np 1` (cache ~10.8 GB, 44 t/s,
+prefill ~200 t/s); a serve needs ~9-9.4 GB free after the cache is sized (draft
+5.4 + ~3.5-3.75 while serving), docs/moe-cache-plan.md section 13. Cache
+counters need `-lv 4` (or `-v`).
 **Before ANY unload/relaunch of a launcher serve, check the child's `/slots`
 for `is_processing`** - an unload killed a user's 6000-token generation.
 Images: `:latest` = e117ee884-widefix (2026-09-28); older images lack the

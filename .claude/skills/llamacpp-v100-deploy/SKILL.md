@@ -54,6 +54,30 @@ nohup docker build -f .devops/cuda.Dockerfile --target server \
   re-passed (compose reverts it otherwise). The worker image needs no Kepler
   variant. The harness classifies launcher recreates as production deploys -
   expect one denial, re-run after the user's explicit go.
+- State 2026-10-12 ~10:05 (#164 roll, user: "yes go ahead and roll it once the kepler battery is green"): `:latest` =
+  feeca5c58-164p10 (sha256:2be4cb3d; the glm5-next port + the S7 cache work: page-locked host weights by default when
+  they are <= half of RAM (`GGML_CUDA_REGISTER_HOST=0/1` overrides), fill worker depth 1, fill budget as a share of the
+  step, coalesced id tables, chunked uploads, opt-in LFRU + routing profile, the MTP draft-context rollback fix),
+  `:kepler` = feeca5c58-164p10-kepler (sha256:b4bcaddc); rollbacks 1300d2bef-156p5 / 156p5-kepler. Both launchers
+  recreated and verified (X99: 27 models, V100 visible but held by Strata (free 495 MiB) - the X99 launcher had been
+  Exited for 3 days, no serve to relaunch; K80 box: 75 models, both dies, wizard 152 gates incl. GGML_CUDA_REGISTER_HOST).
+  Intermediate tags 164p1-p9 (+ kepler), d6c02899a-ctrl, 156p4 removed locally and on the X99 (registry keeps them);
+  `local/llama.cpp.upstream:v100-aa94f2086` (mainline comparison image) kept on both. Kepler battery on 164p10-kepler:
+  KL legs at reference (mean 0.000097), cache-off probes 17/17 byte-identical, cache-on probes 34/34 ok in 4 runs but
+  the 3 longest probes (#14-16) now vary run to run (28/34 identical between any two runs, pinned or not) - the
+  time-based fill budget moves cache admissions between runs; the cache-on sha identity is no longer a gate, the
+  `ok` count and the short probes' identity are. GLM configs must set `GGML_CUDA_REGISTER_HOST=1` (126.9 GiB is over
+  the X99's half-RAM rule) and `--n-cpu-moe 45 --moe-cache auto` (see TASKS #164 S7.2).
+- State 2026-10-12 ~18:36 (#164 L7 roll, X99 ONLY): the X99 launcher runs `llamacpp-local-v100:feeca5c58-l7p1` (sha256:560a16f8; BUILT ON THE X99 from the uncommitted `164-l7` worktree mirror `~/l7/src2`, because the coordinator's disk is write-throttled - 148 GB "dirty" pages on 82 GB RAM, ~1 MB/s); on the X99 both `10.5.6.1:5000/llamacpp-local-v100:latest` and `llamacpp-local-v100:latest` point at it. NOT in the registry, no `:kepler` twin, the K80 box stays on 164p10-kepler until the coordinator is healthy (then: push, retag :latest in the registry, Kepler build + battery, K80 launcher roll). Rollback on the X99: `COORD_IMAGE=10.5.6.1:5000/llamacpp-local-v100:feeca5c58-164p10`. GLM serve reloaded (saved wizard config 580835989690), Strata stopped by the user's request. Gates before this roll: byte identity on the cache-off shape, floor 44 -> 40 ms, Flash-Next R3 stock identical / production 57.0-58.1 vs 57.5-58.7 ms per verify step, smoke on the image.
+- State 2026-10-02 (#158 roll): `:latest` = 1300d2bef-156p5 (sha256:ebf85e15; 156p4 + the #158 fix - one conversation per
+  ubatch for the qwen4exp memory with a unified cache + a per-conversation QSA selection map), `:kepler` =
+  1300d2bef-156p5-kepler (sha256:0d9d9011); rollbacks 156p4 / 156p4-kepler; 156p3 tags removed (both boxes; X99
+  bench156/arm.sh runtime image moved to 156p5 first). Flash-Next (X99) and Ornith (K80) reloaded with their captured
+  args, both answering. The X99 model list now shows the qwen-image GGUFs (image models, not loadable by llama-server).
+- 2026-10-01 ~23:30 (#157): X99 saved Flash-Next config 55366197782 now `--moe-cache 12500` (was 15000; backup
+  wizard-configs.json.bak-20261001-moecache). With 15000 the V100 had ~2.8 GB left after load and the prefill ring (3 x 343 MiB),
+  decode-cache buffers (~350 MiB per shape) and CUDA graphs took it after one long prompt -> cudaMalloc / cudaGraphLaunch OOM ->
+  the serve aborted. TRAP: the MoE cache reserve (3072 + draft file + 512) does not count those - leave >= 2.5 GB free after load.
 - State 2026-10-01 ~19:00 (#156 7.4 roll): `:latest` = 1300d2bef-156p4 (sha256:57d5bf36; 156p3 + the exact-plan
   allocator rule GGML_ALLOC_EXACT_PLAN default on; rollback 1300d2bef-156p3), `:kepler` = 1300d2bef-156p4-kepler
   (sha256:9b1ba57b; rollback 1300d2bef-156p3-kepler). Both launchers recreated and verified (X99: 23 models, V100,

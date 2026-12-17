@@ -13,7 +13,7 @@ description: Develop and gate changes for the llamacpp-v100 fork (true-parallel-
 | Build trees | `~/server/git-projects/llama.cpp-work` (host bind) = `/work` in the container: `build-cpu` (CPU-only, fast iteration) and `build-cuda75` (V100 arch 70, the fleet-serve binary) |
 | Dev container | `llama-devcuda` (long-running; `docker exec` into it). GPUs visible. `fuser` is NOT installed. |
 | Loopback gate scripts | `/work/71-*.sh` (host: `llama.cpp-work/71-*.sh`) |
-| Trunc test vehicle | `/work/hy3-trunc5-mtp.gguf` + `--override-kv hy_v3.block_count=int:5` + env `LLAMA_TRUNC_ARR=1` (reports n_layer **4** to placement validation, not 5) |
+| Trunc test vehicle | `/work/hy3-trunc5-mtp.gguf` + `--override-kv hy_v3.block_count=int:5` + env `LLAMA_TRUNC_ARR=1` (reports n_layer **4** to placement validation, not 5)  **GONE since 2026-10-02** (deleted in a disk cleanup; `wizard-test-models/hy3-trunc5-mtp.gguf` is a dangling symlink to it) - the G4 loopback gate cannot run until it is regenerated from the full Hy3 GGUF |
 | MoE-cache battery kits (#151) | `llama.cpp-work/151-kepler/`, `151-v100/` (pre/post/serve.sh + probes.py, `mb-gate.sh`); vehicle `/work/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf` |
 
 ## Build commands
