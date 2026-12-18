@@ -260,3 +260,20 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   - ncmoe 36 NCCL 12.7-14.4; same with GGML_CUDA_ALLREDUCE=internal 10.5-12.8; ncmoe 35 NCCL 11.2-13.8;
     ncmoe 34 NCCL 12.8-14.8 (31.6 GB each, full). All below layer split's 15.7-15.9. Text coherent, steady per setting.
   - Verdict: layer split + hand-placed GPU expert layers stays the best stock 2-GPU shape.
+
+- 2026-12-18 ~22:00 #165 P3 GATE (CPU, 10.5.6.2, UD-Q4_K_XL, -fa on -nr --no-op-offload, 2048-token chunk of
+  README+build.md, so the indexer's top-512 really selects among ~1024 CSA rows):
+  | pair | mean KLD | max KLD | same top-1 | PPL (first named) |
+  |---|---|---|---|---|
+  | stock CPU build (same source 6ffc54b77, AVX2) vs stock image (CUDA build, -ngl 0) | 0.0032 | 0.170 | 98.2 % | 2.3157 vs 2.3036 |
+  | ours vs stock image | 0.0034 | 0.099 | 98.0 % | 2.2997 |
+  | ours vs stock CPU build | 0.0039 | 0.220 | 97.7 % | |
+  | ours vs stock image, LLAMA_DSV41_SPARSE=0 both | 0.0033 | 0.110 | 98.4 % | |
+  Two builds of the SAME stock source differ as much as ours does: the end-to-end KL is the cross-build floor.
+  Tensor dump (llama-eval-callback, both CPU builds, same AVX2 flags, 14-token prompt): every tensor equal (sums to
+  1e-6) through embeddings, hc mixes, norms, q/kv and the partial rope; the FIRST difference is the flash-attention
+  output attn_raw-0 at 7e-6 relative, grown by the Q8_0-activation matmuls. Cause: the fork's CPU FA accumulates
+  V*softmax in FP16 when V is F16 (older kernel); stock accumulates in F32. Fork-wide and CPU-only; serving runs FA
+  on the V100 (CUDA), compared directly at P4. Possible later fork-wide fix (port the F32 accumulator; changes CPU
+  numerics of every model): user's call. Greedy smoke "The capital of France is" -> " Paris." VERDICT: P3 PASS
+  (structure exact; residual = CPU FA accumulator). Not yet exercised: candidate-block selection (> ~32k tokens).
