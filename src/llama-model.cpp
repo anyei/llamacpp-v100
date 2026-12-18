@@ -543,6 +543,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }();
         const bool dsa_arch =
             ud->model->arch == LLM_ARCH_DEEPSEEK4  ||
+            ud->model->arch == LLM_ARCH_DEEPSEEK41 || // #165 (upstream counts it as dsv4)
             ud->model->arch == LLM_ARCH_DEEPSEEK32 ||
             ud->model->arch == LLM_ARCH_GLM_DSA;
         if (attn_owner >= 0 && (size_t) attn_owner < ud->n_devices && dsa_arch) {
@@ -640,6 +641,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // head, no per-head split; attn_output.weight does not even exist)
         const bool mirror_attn = hparams.is_mla() ||
             ud->model->arch == LLM_ARCH_DEEPSEEK4  ||
+            ud->model->arch == LLM_ARCH_DEEPSEEK41 || // #165
             ud->model->arch == LLM_ARCH_DEEPSEEK32 ||
             ud->model->arch == LLM_ARCH_GLM_DSA;
         if (mirror_attn &&
