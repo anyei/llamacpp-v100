@@ -1,0 +1,285 @@
+# #165 - DeepSeek-V4.1-Flash-1214 in the fork: implementation doc
+
+Status: APPROVED 2026-12-18 (v2: the independent review's 2 blockers + 13 majors folded in, see section 11).
+The user's picks are in section 9a. Work on branch `165`, a commit per step. Parent plan: `docs/deepseek41-1214-plan.md` (facts, stock
+probes in sections 11-12). Research behind this doc: `research/165/` (A port inventory, B Lapilli/Basalt, C other
+engines, D stock profile, S1 hardware, impl-review).
+
+## 1. Goal and contract (user, 2026-12-18)
+
+- Our fork serves DeepSeek-V4.1-Flash-1214 on 10.5.6.2's V100s faster than Lapilli, the best engine there.
+- Race file: unsloth **UD-Q4_K_XL** (MXFP4 routed experts 269 GiB, Q8_0 Engram table 195 GiB, Q8_0/F32 rest) + the
+  1214 DSpark drafter (Q8_0, 7.98 GB) + mmproj-F16 (vision). User: vision YES, DSpark YES, 1 V100 first, then 2.
+- Quality: stock llama.cpp quality and accuracy. No lossy shortcut (no top-5 routing, no lossy requant, no
+  approximate kernels). Gate definition: section 7 (user decision D1).
+- Two possible bars (user decision D0):
+  - Lapilli v0.12 as served today: 1 V100, 1017 GSQ-RCO IQ2_XXS pack (its own table: KLD 0.43 / top-1 80 % vs BF16,
+    expert 8.6 MB vs our 18.8 MB): decode 23-30 t/s short, 10.6-22 after 15-51k prompts; prefill 90-120 t/s at
+    2-5k, 240-280 at 17-47k.
+  - Lapilli on OUR file (#166, Q8_0 Engram support; needs the disk decision first) - the fair same-file bar.
+
+## 2. Where we start (measured 2026-12-18, stock image `llamacpp:v100-server` 6ffc54b77, same file)
+
+| Shape | decode t/s |
+|---|---|
+| stock defaults (`-cmoe`, 48 thr both nodes, page cache spread) | 7.1-7.3 |
+| experts in node-1 page cache (`numactl --preferred=1` preload), `-t 48` on node 1 | 10.1-11.2 |
+| + DSpark n-max 1 + layer 39 experts on GPU | 13.0-13.1 |
+| 2 V100, layer split, 2 expert layers per card by `-ot`, DSpark n1 | 15.7-15.9 |
+| 2 V100, `-sm tensor` + NCCL (best of 3 shapes) | 12.8-14.8 |
+| prefill, 1 V100, `-ncmoe 40`, ub 512 / 2048 / 4096 (t/s) | 43 / 98-102 / 134-135 |
+
+Per-token profile (research D, `-cmoe -t 48` node 1, ~92 ms/token, nothing overlaps):
+- CPU routed experts, layers 0-35: 41.7 ms = 1.10 ms/layer = ~102 GB/s, i.e. already at node-1 bandwidth
+  (112.8 MB of experts per layer, 4.51 GB per token; GB = 1e9 bytes throughout this doc).
+- CPU routed experts, layers 36-39: 23.0 ms. Their pages sit on node 0 (experts 289 GB > node 1's ~258 GB of
+  page cache), and node-1 cores read node-0 pages at 15 GB/s: 25 % of the token.
+- GPU segments 25.3 ms: kernels 21.7 ms in 1,705 kernels/token (~900 tiny ones ~5 ms). Split: attention 12.9,
+  HC 2.1, shared expert + router + top-k 3.6, rms_norm 1.6, indexer 0.5, head 0.84. GPU idle 72 %.
+- Layer 0 is 2.6x slower (2.9 ms), cause unknown. 24 % of CPU thread time is barrier spin.
+- Tail stalls: p99 181 ms, 3 of 389 tokens > 1 s, all inside CPU expert windows (~10 % of mean t/s), cause unknown.
+- Engram: 48 row reads/token, < 0.1 ms while the table is in page cache.
+- Prefill: bound by expert bytes over PCIe (~6.9 GB/s, already from pageable memory; pinned measured 6.70 vs
+  pageable 6.57 in S1, so pinning is NOT a lever here).
+
+Hardware: node-1 RAM 122 GB/s (252 GiB), node-0 37 GB/s (220 of 256 GiB seen: suspected bad or mismatched DIMM, the
+user's to check), all 3 V100 on node 0, H2D 6.7 GB/s from either node, Gen3 x8 each, ~13.5 GB/s for 3 at once.
+
+## 3. The arithmetic of the target (DERIVED; every term is measured as its lever lands)
+
+Decode of one token is a chain: layer l+1's attention needs layer l's MoE output. So only the GPU work that runs
+DURING the CPU expert work of the same layer can hide: the shared expert (~2.5 ms/token) and the GPU-cached routed
+experts (~1-2 ms). Attention, HC, norms, router and head (~20-22 ms today, ~13-17 ms after fusions) stay serial.
+
+| 1 V100 (CPU bytes 4.51 GB x 0.79 = 3.56 GB if the GPU cache covers 21 % of picks) | ms |
+|---|---|
+| CPU experts at node-1 speed (~102 GB/s) | ~35 |
+| CPU experts at ~130-140 GB/s (both nodes, each expert row-split, L1) | ~26 |
+| serial GPU after fusions (L4) | ~13-17 |
+| handshakes (40 per token) | ~2-4 |
+| **token** | **~41-56 ms = 18-24 t/s; with DSpark n1 (~+10 %) ~20-26 t/s** |
+
+2 V100 (37 % coverage): ~21-28 t/s, ~23-31 with DSpark.
+
+What this means, stated plainly:
+- On short chats, ONE V100 on the Q4_K_XL most likely does NOT beat Lapilli's 23-30 t/s, which Lapilli gets from a
+  2-bit file with 2.2x smaller experts and much lower quality.
+- The likely wins are:
+  - decode after long prompts (Lapilli drops to 10.6-22, because it loses its GPU cache to prefill);
+  - prefill, with prompt prune + big ubatches;
+  - 2 V100s;
+  - the same-file race (#166).
+- The biggest unknown is the GPU cache's real hit rate on 1214. The 21 %/37 % figures are Strata's STATIC profile
+  of an older checkpoint (recorded before 2026-11-11, i.e. 1017 or earlier). Lapilli reaches ~80 % hits with a
+  dynamic cache, but it promotes ~14 experts per token; at our 18.8 MB that is ~263 MB = ~39 ms of PCIe per token,
+  which is not sustainable. A fill budget of ~0.35 x 6.7 GB/s x 35 ms = ~80 MB (~4 experts/token) is. Where 1214
+  lands between static and dynamic is measured in step L2.
+
+## 4. Route: port mainline's deepseek41 into the fork (research A)
+
+Mainline's `llama_model_deepseek41` derives from mainline's refactored deepseek4 class and its helpers; the fork's
+deepseek4 is a different class tree. So the port follows the #164 pattern:
+- new `src/models/deepseek41.cpp` (~1,250 lines);
+- a private copy of mainline's deepseek4 helpers + hparams loader (~700-800);
+- a renamed private copy of mainline's dsv4 KV cache with its V4.1 branches (~2,700);
+- ~20 guarded hunks in shared files.
+The fork's `deepseek4.cpp` and its dsv4 cache stay untouched, so V4-0731 is safe. Port FROM upstream/master
+80ca635e1; the stock build on 10.5.6.2 hashes identical for every deepseek41-relevant file.
+
+Dependency choices:
+- `ggml_rope_set_offset`: not ported; each use becomes view + rope + concat (fork deepseek4.cpp:881-917 math; a few
+  extra concat kernels).
+- `n_kv_max` in attention: dropped, as in #164. This matters only for prefill; decode takes the gather path.
+- `ggml_swiglu_clamp`: not needed (fork clamp + `swiglu_split` is the same math).
+- Mainline's own MoE cache (3.2k lines) and #34173: not ported; the fork's cache + doorbell is used instead.
+- The fork already has `prefetch_rows` / `gather_tables` (llama-model.h:742-756). The Engram table MUST be nominated
+  as a gather table (with `LLAMA_MMAP_RANDOM`), or the shard map's MAP_POPULATE (llama-mmap.cpp:532) pages in all
+  195 GiB at load.
+- Missing indexer CUDA commits upstream: check them; they matter for long-context decode, our best race leg.
+
+Sites where a miss computes wrong with no error (research A section 2 + review):
+- clamp-before-SiLU: llama-graph.cpp:1673 (shared), :2225 (routed), :2116 and :2300 (MoE-cache chains),
+  llama-moe-doorbell.cpp:124 (CPU misses);
+- weight-sum epsilon, :2032: `scale_bias(sum, 1, 1e-20)` for deepseek41;
+- rope type, llama-model.cpp:3367: the switch falls through to NONE (:3494) if missed;
+- the token stored for embedding (image) rows feeds the Engram hash: the fork stores
+  `ple_image_token_id`/`ple_eos_token_id` (llama-kv-cache.cpp:1258-1264), mainline `ple_embd_token` = NULL for
+  deepseek41. Wrong with vision on;
+- semi-silent: llama-model.cpp:3082 (nextn filter), :3282 (`n_swa` = 0), the K/V type check;
+- **must NOT add** deepseek41 at llama-kv-cache.cpp:367 (indexer-K Hadamard rotation is off for V4.1).
+
+Softplus: mainline computes `log1pf(expf(x))`, the fork `logf(1+expf(x))`; porting it globally shifts V4-0731
+routing. Proposal: a per-op mode only deepseek41 turns on (~40 lines), done BEFORE P3, so the CPU-only port can aim
+at bitwise-identical logits with stock (D2).
+
+In scope (user): chat template + DSML tool calls + thinking (~340 lines), DSpark (~350-450: the 74bca3950-era dflash
+hunk + the efa8709c5 SWA replay), vision (~700, needs 7798007a2 + 9400c8946 first).
+
+Size: text-only core ~5.1-5.3k lines; everything ~7.5-8.5k. Effort ~5-7 sessions before speed work.
+
+## 5. Port steps (each builds and is gated; reference = the stock build on 10.5.6.2, same file and flags)
+
+- P0 Worktree `llama.cpp-work/165` (branch `165`) from master 966de1022. Drop in deepseek41.cpp; the compile errors
+  are the adaptation list.
+- P1 Registry, keys, hparams, tensors, Engram as a gather table, stub graph. Gate: loads the real GGUF without
+  paging in the table; `print_info` matches stock's.
+- P2 dsv41 KV cache copy + model routing; upstream arch tests ported. Gate: a synthetic deepseek41 decodes on CPU.
+- P2b Softplus mode (D2).
+- P3 Dense graph on CPU. Gate: logits BITWISE equal to stock CPU on 32 tokens (the relevant files are
+  hash-identical), else KL at the noise floor with top-1 100 %.
+- P4 Sparse path on CUDA, 1 V100, `-cmoe`. Gates:
+  - G-base (section 7) against stock, same flags;
+  - 4 texts read;
+  - the #164 no-regression ladder (V4-0731, GLM-5.3, Flash-Next byte identity).
+- P5 Prompt prune (efa8709c5). Gate: prune on/off at KL noise at 2k/16k (rounding moves; G-ref, not G-exact).
+- P6 Chat/DSML/thinking. Gates: ported test-chat cases, a live tool call, thinking on/off.
+- P7 DSpark. Gates: greedy text spec-on == spec-off with the cache frozen; acceptance ~0.67 at n-max 1 (stock's).
+- P8 Vision. Gates: one image prompt, text read, KL vs stock (exercises the embd-token site).
+- P9 Record a 1214 routing profile (the fork writes one at teardown, llama-moe-cache.h:54) for L1/L2 placement.
+- P10 VRAM budget per card: weights, KV, compute, the 7.98 GB drafter (on GPU or with its experts on CPU), cache.
+- Then the speed levers (section 6), each alone, each gated.
+
+## 6. Speed levers (each: implement, gate quality, measure with Lapilli's `bench_serve.py` client)
+
+In order:
+- **L0 MXFP4 repack check.** On AVX2, MXFP4 is repacked (repack.cpp:4695-4699) and cache/doorbell then skip it.
+  `--moe-cache` already sets `no_extra_bufts` (common/arg.cpp:3337). Check the load log; S1 says plain = repacked
+  speed on node 1.
+- **L5 tail stalls + layer-0 anomaly (first, cheap, ~10 %):** find the cause (reclaim under node-1 pressure,
+  Engram page faults filling node-1 page cache). Candidate fix: Engram rows read with O_DIRECT into a small row
+  cache (Lapilli's way, ~0.25 ms/token), keeping the table out of the page cache.
+- **L1 NUMA row split.** Every expert's rows are split across the two nodes in proportion to measured bandwidth
+  (~77/23 for 122/37 GB/s); two thread pools pinned per node, each computing its rows of every expert, no
+  cross-node barrier (Strata: 531 vs 216 us per expert across vs within a socket). This is exact: each output row is
+  computed whole by one node, with the same kernel. Whole experts per node would gain only ~5 % (node 0 is 2.8x
+  slower per expert). Expected: removes the 23 ms node-0 penalty and adds node-0 bandwidth (~26 vs ~35 ms for the
+  CPU share). Needs bandwidths read at start (DIMM fix may change them). D3 chooses the memory mechanism.
+- **L2 GPU hot-expert cache (the fork's MoE cache)** seeded from the P9 profile; misses on the CPU (doorbell), never
+  fetched synchronously (one expert over PCIe = 2.8 ms vs ~0.3 ms on the CPU). Fill budget ~80 MB/token;
+  `pcie_gbps` set to the measured 6.7 (default 11, llama-moe-cache.h:51-53). Measures the real 1214 hit rate (the
+  plan's biggest unknown). Rounding: GPU vs CPU kernels differ at ulp level (G-ref, D1).
+- **L3 overlap:** doorbell, one handshake per layer through mapped memory; the shared expert and the GPU hits run
+  while the CPU runs the misses; CUDA graphs for the GPU segments. Hides ~3-5 ms/token, not the attention. The
+  doorbell sums the misses on the host and joins them as a partial (llama-moe-doorbell.h:7-10), which reorders the
+  expert sum: G-ref, not G-exact.
+- **L4 GPU segment shrink:** the fork's L7-style fusions (HC, norms; keep eps 1e-20 out of fp16), fuse the ~900 tiny
+  kernels, the top-k MoE fusion. Target 25 -> 13-17 ms serial. Each fusion re-gated against unfused.
+- **L6 prefill:**
+  - prompt prune (P5);
+  - ubatch 4096-8192;
+  - overlap expert upload with compute (the fork's prefill stream ring);
+  - keep the GPU expert cache across long prompts (Lapilli's post-prompt slowdown is it losing its cache).
+  Targets: > 135 t/s at 4-16k (stock today), and Lapilli's 240-280 at long prompts.
+- **L7 DSpark n-max 1-2**, with the drafter placed per P10; re-tuned after L1-L3, since verify cost changes.
+- **L8 two V100s:** layer split with experts placed per card (P2P adds nothing in layer split, measured), the cache
+  on both cards. Lapilli keeps P2P off on Volta (it gave wrong data there): any peer read needs its own gate.
+
+## 7. Quality gates (D1: the user's definition of "stock quality")
+
+Facts:
+- Any GPU-computed expert rounds differently from the CPU kernel: stock with its cache gave different (fluent) text.
+- The fork already drifts ~0.0176 KLD from upstream on V4 (quality-battery reference, TASKS #110).
+- The fork's cache/doorbell only engage at n_tokens <= 8 (llama-moe-cache.h:39), so a batched KL run never exercises
+  them.
+- A dynamic cache makes output depend on earlier requests.
+
+Proposed gates:
+- **G-base:** the port with no levers vs stock: KL (ubatch <= 8 when levers are on), top-1, PPL, plus exact-answer
+  decode probes (quality-battery skill). It sets the floor every lever is compared to.
+- **G-ref:** per lever, KL vs stock within the floor measured between two stock placements with a GPU lane share
+  like the lever's (e.g. `-cmoe` vs `-ncmoe 32`, ~20 % of lanes on the GPU); top-1 and exact-answer probes in the
+  same band. Applies to cache, doorbell, prompt prune, fusions.
+- **G-exact:** levers that only move work without changing per-row arithmetic (L1 row split, L5, DSpark with the
+  cache frozen) must give byte-identical greedy text vs the same build without them.
+- **Frozen-cache mode** (a seeded, non-promoting cache) for G-exact and DSpark gates and for reproducibility tests.
+- **G-text:** read the generated text every leg: decode set, a long prompt, a tool call, an image.
+- **G-noregress:** V4-0731 / GLM-5.3 / Flash-Next / Kepler battery unchanged.
+
+## 8. Risks
+
+- R1 Port drift: mainline's dsv41 cache sits on ~20 cache commits the fork lacks; stubs may hide state bugs.
+- R2 RAM: experts 269 GiB + Engram pages + KV on 472 GiB; node-1 MemFree fell to ~1 GB during tests; experts can be
+  evicted under pressure.
+- R3 Node 0 hardware: a DIMM fix changes node-0 bandwidth; L1 must measure, not hardcode.
+- R4 Short-chat decode on 1 V100 likely below Lapilli's 1017-pack numbers (section 3). Wins are expected on long
+  context, prefill, 2 GPUs and the same-file race.
+- R5 The dynamic hit rate on 1214 is unknown; it decides how much L2 gives.
+- R6 DSpark lands in common/speculative.cpp, a known merge hotspot.
+- R7 Disk: the GGUF fills 10.5.6.2's NVMe (126 GB free); dev images and logs must stay small.
+
+## 9. Decisions for the user
+
+- **D0 Success bar:** Lapilli's current numbers (1017 IQ2_XXS) or Lapilli on our Q4_K_XL (#166, same file, needs the
+  disk decision), or both.
+- **D1 Quality gate:** G-base + G-ref + G-exact as in section 7 (recommended). The alternative, byte identity vs
+  stock everywhere, forbids GPU expert compute and caps speed near stock's ~13-16 t/s. Also: is cache-history
+  dependence of the text acceptable (Lapilli's and mainline's caches have it), with the frozen mode for tests?
+- **D2 Softplus:** deepseek41-only `log1pf` mode (recommended) / port mainline's change for all (breaks V4-0731
+  identity) / keep the fork's form (deepseek41 differs from stock by rounding).
+- **D3 Expert memory for L1.** Facts:
+  - `mbind` does not place page-cache pages of a regular file: they follow the policy of the task that faults them;
+  - `move_pages` can move them only while unpinned;
+  - pinned pages cannot migrate.
+  Options:
+  - (a) the engine faults expert pages in from per-node threads with a node policy (page cache, no extra RAM,
+    evictable);
+  - (b) anonymous per-node buffers filled at load (cannot be evicted, needs 269 GiB anonymous RAM, slower load);
+  - (c) keep the outside `numactl` preload (no code, but no row split).
+  Precondition: the node-0 DIMM check.
+- **D4 Order:** the full port first (P0-P10), then speed; or the text-only core (P0-P5, P9-P10), then L0-L5, then
+  chat/DSpark/vision.
+- **D5 Branch and commits:** worktree `llama.cpp-work/165`, commits per step on branch `165` (the user's call).
+
+## 9a. Decisions taken (user, 2026-12-18)
+
+User's words: "go with your recommendation, i dont want to be strick with stock quality what i dont want is to see
+degradation in quality ... i want to be able to run it at max speed according to what my hardware can deliver and
+retain its quality. so based your decisions around this. do a commit per step on a branch that's fin."
+
+- D0: the bar is the fastest this hardware can deliver with no quality loss. Lapilli's numbers (1017 pack today, our
+  file once #166 lands) are reference points, not a stop condition.
+- D1: G-base + G-ref + G-exact (section 7). Cache-history dependence is accepted; the frozen-cache mode is used for
+  the exact gates.
+- D2: deepseek41-only `log1pf` softplus mode matching mainline; other archs unchanged.
+- D3: (b) anonymous per-node buffers, filled at load with O_DIRECT reads (no second copy in the page cache).
+  Measured 2026-12-18: the box has 472 GiB (node 0 225 GB, node 1 258 GB), so the 269 GiB of experts fit
+  (~207 GiB node 1 + ~62 GiB node 0 at the 77/23 split). Why not (a): the 195 GiB Engram table is read through the
+  page cache too, and under (a) its reads can evict expert pages; that would make speed vary for no gain. Cost: a
+  slower load and 269 GiB held for the serve's life. The node-0 DIMM check stays a precondition for the split ratio.
+- D4: the text-only core first (P0-P5, P9-P10), then the levers L0-L5, then chat/DSpark/vision (P6-P8), then
+  L6-L8. Reason: the biggest unknown (R5, the dynamic hit rate) is measured earliest.
+- D5: worktree `llama.cpp-work/165`, branch `165`, one commit per step.
+
+## 10. Sources
+
+`research/165/`: A-port-inventory, B-lapilli-basalt, C-other-engines (Strata's deleted dsv41 engine, leloch expert
+cache, FreeToken, 1Cat, ninfer), D-stock-profile, S1-hardware, impl-review. Stock probe logs on 10.5.6.2:
+`~/bench165/`.
+
+## 11. Review (2026-12-18, independent reviewer; `research/165/impl-review.md`)
+
+2 BLOCKER, 13 MAJOR, 11 MINOR. I checked these in code:
+- the doorbell partial join (llama-moe-doorbell.h:7-10);
+- the cache `max_batch = 8` (llama-moe-cache.h:39);
+- MAP_POPULATE (llama-mmap.cpp:532);
+- the embd-token site (llama-kv-cache.cpp:1258-1264);
+- `no_extra_bufts` at common/arg.cpp:3337.
+B1 (decode is a layer chain) and B2 (whole experts per node gain little) follow from the dependency and the
+bandwidth numbers.
+
+Folded in:
+- B1: section 3 model and verdict;
+- B2: L1 becomes a row split;
+- M1, M10: doorbell and prompt prune move to G-ref;
+- M2, M3: KL at ubatch <= 8, G-base, a floor sized to the lane share;
+- M4: frozen-cache mode + the D1 question;
+- M5: P10 VRAM budget;
+- M6: P9 1214 profile, fill budget, `pcie_gbps` 6.7;
+- M7: pinned dropped from L6;
+- M8: gather table in P1;
+- M9: the embd-token site;
+- M11: D0;
+- M12: softplus before P3;
+- M13: D3 facts;
+- minors: L0 as a check, units, sites 13/15/19 + rope fallthrough, `n_kv_max` prefill-only, L5 first + Engram
+  O_DIRECT, DIMM precondition, Lapilli's P2P caveat.
