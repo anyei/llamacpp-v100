@@ -298,3 +298,12 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
     greedy 400 tokens, -cmoe: stock 7.76-7.90 t/s (364 tokens, 13.5 GB VRAM), ours 7.54-7.61 t/s (352 tokens,
     11.3 GB VRAM); each deterministic over 3 runs; texts diverge at char 329, both correct and well written (read).
   VERDICT: P4 PASS. Open: candidate-block selection on the real model (> ~32k tokens), P6 chat template.
+
+- 2026-12-18 late #165 P5 GATE (prompt prune, upstream efa8709c5; LLAMA_DSV41_PRUNE=0 disables), 1 V100,
+  -ngl 99 --cpu-moe, perplexity (outputs only for the scored second half, so prune engages):
+  | chunk | pass time off -> on | KLD on vs off (mean / max) | same top-1 |
+  |---|---|---|---|
+  | 2048 (ub 512) | 57.7 s -> 47.1 s | 0.00078 / 0.089 | 99.41 % |
+  | 8192 (ub 1024) | 234.4 s -> 181.7 s | 0.00078 / 0.282 | 99.73 % |
+  Below the 0.0035 rounding floor (P4). Serving (one output per prompt) prunes more than perplexity does.
+  VERDICT: P5 PASS.
