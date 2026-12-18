@@ -319,3 +319,8 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   even a perfect cache on one V100 leaves ~65 % of expert bytes to the CPU. Consequence for the levers: L1 (NUMA
   row split), L3/L5 (overlap, tail stalls) and CPU kernels decide 1-V100 speed; L2 (GPU cache) is secondary;
   2 V100s double the cache share.
+
+- 2026-12-18 late #165 P10 (VRAM budget, 1 V100 32 GB, branch 165, -ngl 99 --cpu-moe -fa on): non-expert weights +
+  KV at -c 72000 + compute = 11.3 GB (stock 13.5 GB). Keep >= 2.5 GB free (fork trap: prefill ring, decode-cache
+  buffers, CUDA graphs). Left for GPU expert slots: ~18 GB without the drafter, ~10-12 GB with the 7.98 GB DSpark
+  drafter on the GPU (its experts can stay on the CPU). By P9, 18 GB of ideal static cache = ~35 % hits.

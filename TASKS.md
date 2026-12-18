@@ -766,6 +766,11 @@ expert parallel (eplocal)**, **distributed fleet — layer split**, and
   tensors equal to stock up to the flash-attention output (fork CPU FA accumulates in FP16, stock F32); end KL vs
   stock 0.0034 = stock-vs-its-own-CPU-build 0.0032. Next: P4 (CUDA, 1 V100, G-base vs stock + #164 no-regression
   ladder incl. V4-0731 identity), P5 prune, P9 routing profile, P10 VRAM, then levers.
+- 2026-12-18 late - P4/P5/P9/P10 DONE (commits 642da8393..8abd22a56): P4 G-base KL at stock's own rounding floor,
+  synthetic CPU/V100 exact, V4 + Flash-Next bit-identical to master, text read; P5 prune -18..22 % prefill time at
+  KL 0.0008; P9 routing is flat (ideal static cache 31 % at 15 GB, 51 % at 38 GB); P10 ~18 GB VRAM free for
+  experts. 1 V100 today: 7.5 t/s (-cmoe), same as stock. Next: levers L0/L5/L1 (CPU side decides 1-V100
+  speed), then P6 chat, P7 DSpark, P8 vision. Needs the user: node-0 DIMM check (L1 split ratio).
 
 ## #166 — Lapilli runs unsloth's DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (Q8_0 Engram table support), for a same-file race with #165 (FILED 2026-12-18 by the user's request; BRIEF WRITTEN, NOT STARTED)
 
