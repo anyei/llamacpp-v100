@@ -1286,6 +1286,32 @@ struct llama_model_deepseek4 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// DeepSeek-V4.1-Flash (TASKS #165): ported from upstream 80ca635e1 with its own loader, helpers and KV cache copy;
+// the fork's deepseek4 stays untouched
+struct llama_model_deepseek41 : public llama_model_base {
+    llama_model_deepseek41(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    // the Engram table (~768M rows) stays host-resident and is read by a few row gathers per token
+    std::vector<const struct ggml_tensor *> gather_tables() const override {
+        if (per_layer_tok_embd == nullptr) {
+            return {};
+        }
+        return { per_layer_tok_embd };
+    }
+
+    // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host
+    // (ggml has no int64 mul/xor/mod)
+    int engram_index(int il) const;
+    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
+
+    // token id -> compressed Engram id (engram.token_map)
+    std::vector<int32_t> engram_token_map;
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 
 struct llama_model_deepseek2ocr : public llama_model_base {
     llama_model_deepseek2ocr(const struct llama_model_params & params) : llama_model_base(params) {}

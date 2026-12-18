@@ -1256,6 +1256,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
                 if (ubatch.token) {
                     ext.tok = ubatch.token[i];
+                } else if (hparams.ple_n_heads > 0 && hparams.ple_embd_dead) {
+                    ext.tok = LLAMA_TOKEN_NULL;
                 } else if (hparams.ple_n_heads > 0) {
                     // an embd batch has already consumed the image placeholder; store what the
                     // reference hashes in input_ids at these positions (EOS for old GGUF files)

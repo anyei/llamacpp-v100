@@ -2930,6 +2930,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
+        model.arch == LLM_ARCH_DEEPSEEK41 || // #165
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
         model.arch == LLM_ARCH_GLM5_NEXT || // #164: 45 layers x (KDA | DSA + k-pool) + mHC + the MoE-cache split
@@ -4192,6 +4193,12 @@ llama_context * llama_init_from_model(
                 return nullptr;
             }
         }
+    }
+
+    // #165: the dsv41 cache stores one KV row type (upstream llama-context.cpp:4888)
+    if (model->arch == LLM_ARCH_DEEPSEEK41 && params.type_k != params.type_v) {
+        LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+        return nullptr;
     }
 
     if (ggml_is_quantized(params.type_v) && params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
