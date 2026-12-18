@@ -307,3 +307,15 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   | 8192 (ub 1024) | 234.4 s -> 181.7 s | 0.00078 / 0.282 | 99.73 % |
   Below the 0.0035 rounding floor (P4). Serving (one output per prompt) prunes more than perplexity does.
   VERDICT: P5 PASS.
+
+- 2026-12-18 late #165 P9 (routing profile, R5 answered). Branch 165 server, 1 V100, -ngl 99 --cpu-moe, 10 varied
+  prompts x 300 greedy tokens (research/165/p9-routing-profile-1214.txt, the fork's moe-cache profile format):
+  | run | VRAM | decode t/s over the 10 prompts |
+  |---|---|---|
+  | --cpu-moe | 11.1 GB | 6.99-7.51 |
+  | --cpu-moe --moe-cache 15000 (LRU) | 26.3 GB | 7.40-7.99 (+6 %) |
+  Ideal STATIC hit rate from the profile (18.8 MB per expert): global top-800 (15 GB) 31 %, top-1000 (19 GB) 35 %,
+  top-2000 (38 GB, two V100s) 51 %; per-layer top-32 (24 GB) 40 %; 8 % of experts never used. Routing is flat:
+  even a perfect cache on one V100 leaves ~65 % of expert bytes to the CPU. Consequence for the levers: L1 (NUMA
+  row split), L3/L5 (overlap, tail stalls) and CPU kernels decide 1-V100 speed; L2 (GPU cache) is secondary;
+  2 V100s double the cache share.
