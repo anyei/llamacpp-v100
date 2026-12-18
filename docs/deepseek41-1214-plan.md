@@ -277,3 +277,24 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   on the V100 (CUDA), compared directly at P4. Possible later fork-wide fix (port the F32 accumulator; changes CPU
   numerics of every model): user's call. Greedy smoke "The capital of France is" -> " Paris." VERDICT: P3 PASS
   (structure exact; residual = CPU FA accumulator). Not yet exercised: candidate-block selection (> ~32k tokens).
+
+- 2026-12-18 late #165 P4 GATE (1 V100, 10.5.6.2; dev bins in llamacpp-local-v100:latest, LLAMA_MMAP_RANDOM=1):
+  - G-base KL, same 2048-token chunk, -ngl 99 --cpu-moe -fa on --no-op-offload:
+    | pair | mean KLD | max KLD | same top-1 |
+    |---|---|---|---|
+    | ours vs stock image | 0.0034 | 0.284 | 98.3 % |
+    | stock -ub 256 vs stock -ub 512 | 0.0035 | 0.156 | 97.9 % |
+    | stock -ncmoe 38 vs stock --cpu-moe | 0.000001 | 0.0003 | 99.9 % |
+    Stock is deterministic with itself, but any rounding change (even the micro-batch size) moves this model by
+    ~0.0035 (the indexer's top-k turns tiny differences into different selected rows). Ours sits at that level;
+    P3's tensor dump shows the graph itself is exact.
+  - Synthetic (test-llama-archs, upstream fixtures): deepseek41 CPU vs V100 NMSE 1.6e-12, meta split over 2
+    V100s 1.7e-12; deepseek4 CPU vs V100 9.9e-13.
+  - No-regression: synthetic deepseek4 (V4-0731 code path) and qwen4exp (Flash-Next) GGUFs give BIT-IDENTICAL
+    logits under master 966de1022 and branch 165 (FNV over all logits, prefill + decode steps). glm5-next's
+    synthetic file does not reload under either build (saver/fixture gap, pre-existing); it touches no changed code.
+    The real V4-Flash (145 GiB) is only on the coordinator's USB-2 disk and does not fit 10.5.6.2's free 124 GB.
+  - G-text, /completion with the stock-rendered prompt (our jinja engine lacks `dict`: chat template = P6),
+    greedy 400 tokens, -cmoe: stock 7.76-7.90 t/s (364 tokens, 13.5 GB VRAM), ours 7.54-7.61 t/s (352 tokens,
+    11.3 GB VRAM); each deterministic over 3 runs; texts diverge at char 329, both correct and well written (read).
+  VERDICT: P4 PASS. Open: candidate-block selection on the real model (> ~32k tokens), P6 chat template.
