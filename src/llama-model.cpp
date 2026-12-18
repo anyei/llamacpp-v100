@@ -3090,9 +3090,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
-                    if (arch == LLM_ARCH_DEEPSEEK4) {
+                    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
                         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
+                        // #165: deepseek41 shares this cache; its V4.1 layout is gated on the arch inside
                         res = new llama_kv_cache_dsv4(
                                 *this,
                                 params.type_k,

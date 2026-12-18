@@ -250,6 +250,17 @@ retain its quality. so based your decisions around this. do a commit per step on
   L6-L8. Reason: the biggest unknown (R5, the dynamic hit rate) is measured earliest.
 - D5: worktree `llama.cpp-work/165`, branch `165`, one commit per step.
 
+## 9b. Route changes during the port (2026-12-18)
+
+- P2: no renamed KV cache copy. Mainline itself puts V4.1 into the shared dsv4 cache with every change gated on
+  `arch == DEEPSEEK41` (74bca3950); the fork does the same (~280 lines instead of ~2,600 copied lines plus copied
+  graph-input classes). For deepseek4 every gated expression evaluates as before (ratios 4/128, overlap
+  CSA/indexer true and HCA false, the scratch-row write keyed on a `pad_blocks` flag that is true exactly where the
+  old `ratio == 4` test was, `comp_kv_src[il] == il`). Safeguard: the V4-0731 byte-identity leg at P4.
+- The fork has no mixed token/embedding ubatches and no `seq_pos_tok_le`; the Engram hash and the shared-history
+  check use the fork's equivalents (identical for consecutive positions; vision re-checked at P8).
+- The P2 decode gate moves to P3 (it needs the graph).
+
 ## 10. Sources
 
 `research/165/`: A-port-inventory, B-lapilli-basalt, C-other-engines (Strata's deleted dsv41 engine, leloch expert
