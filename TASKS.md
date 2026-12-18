@@ -760,6 +760,13 @@ expert parallel (eplocal)**, **distributed fleet — layer split**, and
   worse. Research A-D + S1 in `research/165/`; `docs/deepseek41-1214-impl.md` v2 after review (2 blockers: decode is a
   layer chain so GPU work cannot hide -> 1 V100 estimate 18-24 t/s (20-26 with DSpark), likely BELOW Lapilli's
   1017-pack short-chat 23-30; L1 must row-split each expert across nodes). User's picks 2026-12-18: see impl doc section 9a (max speed with no quality loss; D1/D2 as recommended; D3 (b) per-node anonymous buffers; D4 text-only core first; branch `165`, commit per step).
+- 2026-12-18 eve - PORT P0-P3 DONE on branch `165` (worktree llama.cpp-work/165): ea9499792 docs, bd47ce0dd P1
+  (arch/keys/hparams/tensors/Engram hash; print_info == stock), 8c1c92337 P2 (V4.1 layout gated inside the shared
+  dsv4 cache - impl doc 9b), c9aa49778 P2b (deepseek41-only log1p softplus), f65d295ba P3 (graph). P3 gate: CPU
+  tensors equal to stock up to the flash-attention output (fork CPU FA accumulates in FP16, stock F32); end KL vs
+  stock 0.0034 = stock-vs-its-own-CPU-build 0.0032. Next: P4 (CUDA, 1 V100, G-base vs stock + #164 no-regression
+  ladder incl. V4-0731 identity), P5 prune, P9 routing profile, P10 VRAM, then levers.
+
 ## #166 — Lapilli runs unsloth's DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (Q8_0 Engram table support), for a same-file race with #165 (FILED 2026-12-18 by the user's request; BRIEF WRITTEN, NOT STARTED)
 
 - 2026-12-18 FILED. Branch `q8-engram-1214` of the Lapilli repo on 10.5.6.2 (worktree
