@@ -1889,7 +1889,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             } break;
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
             {
-                probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits)); // [n_expert, n_tokens]
+                // #165 (impl doc D2): deepseek41 uses upstream's log1pf form so its routing matches stock llama.cpp;
+                // every other arch keeps the fork's logf(1 + expf) form (V4-0731 byte identity)
+                probs = ggml_sqrt(ctx0, arch == LLM_ARCH_DEEPSEEK41 ? ggml_softplus_log1p(ctx0, logits)
+                                                                    : ggml_softplus(ctx0, logits)); // [n_expert, n_tokens]
             } break;
         default:
             GGML_ABORT("fatal error");

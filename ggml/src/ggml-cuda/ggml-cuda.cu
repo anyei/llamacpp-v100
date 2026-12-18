@@ -2932,6 +2932,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         if (unary_op == GGML_UNARY_OP_SIGMOID) {
             args.sigmoid = true;
         } else if (unary_op == GGML_UNARY_OP_SOFTPLUS && node_idx + 1 < n_nodes &&
+                   // the fused kernel computes logf(1 + expf); ggml_softplus_log1p (#165) is not fused yet (L4)
+                   ggml_get_op_params_i32(nodes[node_idx], 1) != 1 &&
                    nodes[node_idx + 1]->op == GGML_OP_SQRT && nodes[node_idx + 1]->src[0] == nodes[node_idx]) {
             // sqrt(softplus(x)) scoring (DeepSeek-V4)
             args.sqrt_softplus = true;
@@ -3527,7 +3529,9 @@ static int ggml_cuda_try_ew_chain(ggml_backend_cuda_context * cuda_ctx, const gg
                 memcpy(&op.p1, (const float *) node->op_params + 1, sizeof(float));
                 break;
             case GGML_OP_UNARY:
-                ok = (j == i || node->src[0] == prev) && ggml_cuda_ew_chain_supports_unary(ggml_get_unary_op(node));
+                ok = (j == i || node->src[0] == prev) && ggml_cuda_ew_chain_supports_unary(ggml_get_unary_op(node)) &&
+                     // the chain's softplus is the logf(1 + expf) form; ggml_softplus_log1p (#165) runs stand-alone
+                     !(ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS && ggml_get_op_params_i32(node, 1) == 1);
                 op.kind  = GGML_CUDA_EW_UNARY;
                 op.unary = (int32_t) ggml_get_unary_op(node);
                 break;

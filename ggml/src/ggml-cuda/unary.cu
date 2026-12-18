@@ -94,6 +94,11 @@ static __device__ __forceinline__ float op_softplus(float x) {
     return (x > 20.0f) ? x : logf(1.0f + expf(x));
 }
 
+// ggml_softplus_log1p (op_params[1] == 1)
+static __device__ __forceinline__ float op_softplus_log1p(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
 static __device__ __forceinline__ float op_elu(float x) {
     return (x > 0.f) ? x : expm1f(x);
 }
@@ -255,7 +260,11 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_unary<op_softplus>(ctx, dst);
+    if (ggml_get_op_params_i32(dst, 1) == 1) {
+        ggml_cuda_op_unary<op_softplus_log1p>(ctx, dst);
+    } else {
+        ggml_cuda_op_unary<op_softplus>(ctx, dst);
+    }
 }
 /* gated ops */
 
@@ -620,7 +629,11 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
             ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node);
             break;
         case GGML_UNARY_OP_SOFTPLUS:
-            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+            if (ggml_get_op_params_i32(unary_node, 1) == 1) {
+                ggml_cuda_op_unary_mul_impl<op_softplus_log1p>(ctx, unary_node, mul_node);
+            } else {
+                ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+            }
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");

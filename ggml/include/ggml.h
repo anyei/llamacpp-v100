@@ -1021,6 +1021,12 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // softplus computed as log1pf(expf(x)) (x > 20: x), as upstream llama.cpp computes it since 74bca3950; the plain
+    // ggml_softplus keeps logf(1 + expf(x)). The mode rides in op_params[1] = 1 (CPU and CUDA honor it). (#165, deepseek41)
+    GGML_API struct ggml_tensor * ggml_softplus_log1p(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
     GGML_API struct ggml_tensor * ggml_softplus_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);

@@ -81,6 +81,11 @@ static inline float op_softplus(float x) {
     return (x > 20.0f) ? x : logf(1.0f + expf(x));
 }
 
+// ggml_softplus_log1p (op_params[1] == 1)
+static inline float op_softplus_log1p(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
 static inline float op_floor(float x) {
     return floorf(x);
 }
@@ -303,7 +308,11 @@ void ggml_compute_forward_expm1(const ggml_compute_params * params, ggml_tensor 
 }
 
 void ggml_compute_forward_softplus(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_softplus>(params, dst);
+    if (ggml_get_op_params_i32(dst, 1) == 1) {
+        unary_op<op_softplus_log1p>(params, dst);
+    } else {
+        unary_op<op_softplus>(params, dst);
+    }
 }
 
 void ggml_compute_forward_floor(const ggml_compute_params * params, ggml_tensor * dst) {
