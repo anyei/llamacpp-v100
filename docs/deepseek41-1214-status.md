@@ -1,103 +1,78 @@
-# #165 status log - DeepSeek-V4.1-Flash-1214 in the fork
+# #165 status - DeepSeek-V4.1-Flash-1214 in the fork
 
-Living document. Newest entry on top of "Log". Design: `deepseek41-1214-impl.md`; gate tables: the log section of
-`deepseek41-1214-plan.md`. Branch `165`, worktree `~/server/git-projects/llama.cpp-work/165`. Nothing is pushed,
-no image is rolled, the launcher and `:latest` are untouched.
+State: 2026-12-19 08:05. Branch `165` (worktree `~/server/git-projects/llama.cpp-work/165`), one commit per step.
+Nothing is pushed or merged, no image is built or rolled, the launcher and `:latest` are untouched. Design:
+`deepseek41-1214-impl.md`; every gate table: the log section of `deepseek41-1214-plan.md`.
 
-User's standing instruction (2026-12-18/19): work through all the steps without stopping, take the decisions that would
-need the user, list them here for later review. One commit per step. Bar: max speed on this hardware, no quality loss.
+User's standing instruction (2026-12-18/19): work through all the steps, take the decisions, list them here.
 
-## Where it stands
+## Results (UD-Q4_K_XL, 10.5.6.2, 10 mixed prompts x 300 greedy tokens)
 
-| Step | State | Commit | Result |
+| | decode t/s | note |
+|---|---|---|
+| this port on day one | 7.5 | |
+| stock best, 1 V100 | 13.1 | DSpark n1 + 1 expert layer on the GPU, experts preloaded on node 1 |
+| **fork, 1 V100, no drafter** | **15.0-15.4** | bit-exact to the fork's plain path |
+| **fork, 1 V100, DSpark** | **17.27** | 15.4-21.3 by prompt |
+| stock best, 2 V100s | 15.7-15.9 | |
+| **fork, 2 V100s, DSpark** | **18.15-18.28** | 16.0-21.9 by prompt |
+| Lapilli, 1 V100 (2-bit file) | 23-30 short chats | NOT beaten on short chats; 10.6-22 after long prompts |
+
+| prompt | before | now | stock |
 |---|---|---|---|
-| P0-P5, P9, P10 port | done | ea9499792..516f1c3a3 | text core = stock within rounding; 7.5 t/s |
-| L0 repack check | done | (in 219006e8f) | repack gains nothing |
-| L5 Engram O_DIRECT | done | 219006e8f | first request 3.5 -> 10.1 t/s, exact |
-| L1 NUMA row split | done | ca6256d84 | 9.9-10.2 -> 15.1-15.4 t/s, exact |
-| L3 doorbell NUMA executor | done | 272247c1b | +25 % for the doorbell shape, exact; not the default |
-| L2 GPU expert cache | measured | (plan log) | +~5 % at best, changes rounding: off by default |
-| L4a Volta small-K GEMV | done | a7e335192 | -1.2 ms/token GPU, exact |
-| P6 chat / tool calls | done | 9c1f39885 | renders = stock byte for byte, live tool calls OK |
-| L6 prefill | measured, config only | | 17k prompt 60 -> 149 t/s (`-ub 8192` + cutoff 3200); 50-token prompt 10.6 -> 1.4 s |
-| P7/L7 DSpark | done | e0d14e91b | 16.70-16.82 t/s (+11 %) with `--spec-draft-n-max 3 --spec-draft-conf-min 0.7`; no quality change (KL at the rounding floor) |
-| Saved-state fix (found by the P7 gate) | done | f260e64a9 | exact continuation after a state load |
-| P8 vision | done | e4657bbf0 | same image answers as stock |
-| L8 two V100s | works; final run queued | | 18.28 t/s with DSpark + 4 expert layers on the cards (stock 15.7-15.9) |
+| 50 tokens | 10.6 s | 1.4 s | not measured |
+| 400 tokens | 19.5 s | 4.4-5.4 s | not measured |
+| 800 tokens | 25.5 s | 7.6 s | not measured |
+| 17k tokens | 60 t/s | 152 t/s (no drafter, ub 8192), 98.5 (drafter, ub 4096) | 66.9 t/s (ub 2048) |
+| 51k tokens | | 120.6 t/s, 13.0 t/s decode | 117.7 t/s, 10.7 t/s decode (ub 8192) |
 
-Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, `-ngl 99 -cmoe -nr -fa on -t 36
--C 0xFFFFFF000FFF --cpu-strict 1 --jinja`, container cpuset 0-95, `--ulimit memlock=-1`.
+Quality: text KL vs stock 0.0034 (stock's own rounding floor 0.0032-0.0035); 51k-token needle test answered word for word
+like stock; chat prompts byte-identical to stock; vision answers equal in content; DSpark steps KL 0.0019-0.0036.
 
-## Decisions taken for the user (change any of them later)
+## How to run (not deployed: dev binaries in 10.5.6.2 `~/bench165/devbins165cuda-final2`)
 
-1. Node 0 keeps 7 DIMMs (the user's own decision).
-2. Engram rows read with O_DIRECT, default on (`LLAMA_ENGRAM_DIRECT=0` = old path).
-3. Expert split 82/18 (node 1 / node 0), 36 pinned threads; opt-in through `LLAMA_NUMA_SPLIT`.
-4. Pages placed by first touch (docker blocks `mbind` without SYS_NICE); load takes ~4 min.
-5. GPU expert cache and doorbell off by default (small gain, changes rounding).
-6. Earlier reasoning is dropped in multi-turn chats (the template's default; `--preserve-reasoning` = stock's).
-7. Volta small-K kernel change default on (exact; `GGML_CUDA_SMALLK2=0` = off).
+Environment: `LLAMA_MMAP_RANDOM=1 LLAMA_NUMA_SPLIT=1,0.82 GGML_OP_OFFLOAD_MIN_BATCH=4800`; container cpuset 0-95,
+`--ulimit memlock=-1`, `--init`. Load ~3.5 min.
 
-## For the user to do or decide
+    common:  -m DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf -np 1 -fa on -c 72000 -ngl 99 -nr --jinja
+             -t 36 -C 0xFFFFFF000FFF --cpu-strict 1 -tb 96 -Cb 0xFFFFFFFFFFFFFFFFFFFFFFFF --cpu-strict-batch 1
+    drafter: -md dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf -ngld 99 --spec-type draft-dspark
+             --spec-draft-n-max 3 --spec-draft-conf-min 0.7
+    vision:  --mmproj mmproj-F16.gguf
 
-- **CPU governor**: it does cost speed (cores average 2.6 of 3.35 GHz while decoding). Try
-  `sudo cpupower frequency-set -g performance` (reversible: `-g schedutil`), then re-measure decode.
-- Keep `kernel.numa_balancing=0` (/etc/sysctl.d/99-numa-balancing.conf, set 2026-12-09): turning it on would let the
-  kernel move the placed expert pages.
+| shape | flags | VRAM |
+|---|---|---|
+| A: 1 card, fastest answers | common + drafter + `-cmoe -b 4096 -ub 4096` | 25.1 GB |
+| B: 1 card, long prompts | common + `-cmoe -b 8192 -ub 8192` | |
+| C: 2 cards | common + drafter + `--spec-draft-device CUDA1 -sm layer -ts 1,1 -b 4096 -ub 4096 -ot "blk\.([0-9]\|1[0-7]\|2[0-9]\|3[0-8])\.ffn_(gate\|up\|down)_exps=CPU"` | 23.1 + 26.9 GB |
 
-## Log
+Do not use the drafter with `-ub 8192` on one card (31.9 of 32 GB). Vision + drafter together is not tested.
 
-- 2026-12-19 morning (5), box clock 06:03. Queue: q9 (OMP_WAIT_POLICY=active: do spinning threads keep the clocks up?)
-  -> q10 (final shapes, 1 and 2 cards) -> q11 (96 prompt threads without the shared-queue code).
-  - P7 quality settled: KL of 2- and 4-token steps vs 1-token steps 0.0019 / 0.0036 (rounding floor 0.0035), PPL ratio
-    0.998-1.003. P8 vision committed after a 4-question comparison with stock.
-  - L6: `GGML_OP_OFFLOAD_MIN_BATCH=3200` (experts on the CPU below 3200 tokens): 50 tokens 10.6 -> 1.4 s, 400 tokens
-    19.5 -> 5.4 s. 17k prompt 149.4 t/s. `-tb 96 -Cb 0xFFFFFFFFFFFFFFFFFFFFFFFF`: 800 tokens 9.2 -> 7.5 s.
-  - `--poll 100`: no effect (OpenMP build ignores it; the clocks did not change), so it says nothing about the governor.
-  - Shared CPU row queues in prefill: no gain at equal threads (92.0 vs 94.8 t/s); kept uncommitted until q11.
-  - All other architectures behave as on master (test-llama-archs, 141 archs).
+## Decisions taken for the user (change any of them)
 
-- 2026-12-19 night (4), box clock 04:36. Queue: q4 (two cards) -> q5b (prompt size) -> q6 (KL of 1/2/4-token steps)
-  -> p8b (vision, ours; stock's answers in p8-stock.json) -> q7 (--poll 100, best DSpark settings, two cards).
-  - DSpark, 10 prompts (off = 15.12 / 14.94): n-max 1 conf 0.5 = 16.22; n-max 1 conf 0.7 = 15.79; **n-max 3 conf 0.7 =
-    16.70 t/s (+11 %)**. 5 of 10 n-max 1 texts differ from draft-off; only 2 of the 5 are near ties (logprob gap 0.03,
-    0.06; others 0.39-0.68, and at 2 of those the plain run disagrees with its own recomputation). NOT settled: q6
-    measures it properly.
-  - Expert layers on the GPU: 1 card, 2 layers (`-ncmoe 38`, 25.0 GB): 15.51 t/s (+3 %). 2 cards, 6 layers: ~16.1, but
-    out of memory on a longer prompt (the upload buffer needs +4.6 GB at `-ub 2048`): keep 2 layers per card.
-    On 2 cards the fused HC pre kernel turns itself off (layer 21 boundary): small loss, to fix.
-  - CPU clocks while decoding: cores average ~2.6 GHz, some at 1.5, max 3.35 (governor schedutil). Each layer waits for
-    its slowest thread. `--poll 100` is being tested; the real fix needs the user's sudo (below).
-  - One of my test scripts used port 8399 (the user's llama-launcher): two POST /tokenize requests got HTTP 400, nothing
-    was loaded or changed. Moved to 8411.
+1. Engram rows read with O_DIRECT, default on (`LLAMA_ENGRAM_DIRECT=0`).
+2. Expert rows 82/18 over the CPUs, 36 pinned decode threads; opt-in (`LLAMA_NUMA_SPLIT`). First-touch placement.
+3. GPU expert cache and doorbell off: +5 % at best, changes rounding.
+4. Earlier reasoning is dropped in multi-turn chats (template default; `--preserve-reasoning` = stock).
+5. Volta small-K kernel default on, exact (`GGML_CUDA_SMALLK2=0`).
+6. Prompts under 4800 tokens compute their experts on the CPU (env above; this box only, not a code default).
+7. DSpark: up to 3 drafts, confidence 0.7.
+8. Rejected after measuring, code removed: page-locking the experts, shared CPU queues in prefill. No effect: the
+   prefill stream ring, `--poll 100`, `OMP_WAIT_POLICY=active`.
 
-- 2026-12-19 night (3), box clock 03:45. Queue on 10.5.6.2 `~/bench165`, each waits for the one before: q3 (DSpark
-  confidence thresholds + tie check, q3.log) -> q5 (prompt time by size, experts on GPU vs CPU, q5.log) -> p8 (vision vs
-  stock, p8.log) -> q4 (expert layers on 1 and 2 cards, q4.log).
-  - L6 TRUE bottleneck (Nsight, 40 s inside a prefill): uploads active 75 % at 6.6 GB/s = the PCIe x8 link limit,
-    kernels 17 %. (nvidia-smi's "100 %" counted copies; the note in entry (1) that prefill is compute-bound is WRONG.)
-    Cost model that fits: every batch uploads the experts of the layers it runs, ~23 s when the prompt prune skips the
-    later layers, ~41 s for the last batch. So bigger batches win, and small last batches / short prompts pay the full
-    41 s. Page-locking and the stream ring give nothing (the ring may not engage; not checked).
-  - Server flag to adopt: `-b 8192 -ub 8192`.
+## For the user
 
-- 2026-12-19 night (2): P7 coded (design + independent review in impl doc 9c): rollback planes in the dsv4 cache (V4.1
-  only), restore/snapshot + feature capture in deepseek41.cpp, the V4.1 drafter graph in dflash.cpp. Offline gate
-  `llama.cpp-work/165-tools/rs-rollback` (source in research/165/p7): 153 random rounds, state bytes and logits
-  identical, np 1 and np 2; two deliberate bugs (snapshot one token off, persist before snapshot) are both caught.
-  V4 and qwen4exp synthetic logits hashes = master.
-  - BUG FOUND AND FIXED (f260e64a9): saved state dropped the Engram token history, so the 2-3 tokens after every state
-    load (server prompt cache, checkpoints) were slightly wrong on V4.1.
-  - Correction: stock's DSpark gain on this box was +10-12 % like for like, not +17 % (that run also had an expert
-    layer on the GPU).
-- 2026-12-19 night (1): L6 prefill, 17k prompt: streaming uploads 59.5/60.3 t/s (no gain), streaming + page-locked
-  54.6/54.7 (slower; change dropped). With streaming the GPU is 93-100 % busy: prefill is GPU compute-bound, not
-  copy-bound (an earlier note here said the opposite). Next: profile a prefill batch, try `-ub 4096`.
-  On 10.5.6.2 `~/bench165/q1.sh` runs, in order: l6-nsys (profile), ub4096 (l6-ub4096.log), p7.sh n-max 1, 2, off
-  (q1.log, texts/).
+- Merge / push / image build / roll: your call, nothing done.
+- CPU governor is `schedutil`; cores average ~2.6 of 3.35 GHz while decoding. Untested whether it costs speed (needs
+  sudo): `sudo cpupower frequency-set -g performance`, back with `-g schedutil`.
+- Keep `kernel.numa_balancing=0` (/etc/sysctl.d/99-numa-balancing.conf): turning it on could move the placed pages.
+- Fixing DIMM slot P1-DIMMG1 is still the largest single gain left: node 0 reads 39 GB/s instead of ~124.
 
-- 2026-12-19: L6 started. Same 17k prompt, `-ub 2048`: stock 66.1/66.9 t/s, ours 59.8-60.8. (The older 98-102 stock
-  figure was another prompt.) Cores are idle in prefill (load ~1): at >= 32 tokens the scheduler computes the experts on
-  the GPU and one thread copies the weights over PCIe, so prefill is upload-bound. Letting every CPU thread take every
-  row in prefill changed nothing (60.5/60.6) and was reverted. Now testing `GGML_SCHED_PREFILL_STREAM=1` with and
-  without `GGML_CUDA_REGISTER_HOST=1` (extended to the `CPU_NUMA` buffer, uncommitted in src/llama-model.cpp).
+## Known gaps
+
+- Lapilli's short-chat speed is not reached. Per token: ~25 ms GPU + ~40 ms CPU memory reads, strictly in turns.
+- `-np > 1` with DSpark: covered by synthetic tests only. `LLAMA_SPEC_TREE` must stay off for this model (not guarded).
+- The V4 (not 4.1) DSpark drafter applies the SwiGLU clamp in the wrong order (reviewer's finding, not checked or
+  changed): could cost it acceptance.
+- glm5-next and kimi-linear synthetic models fail to reload, as on master.
+- KV state files of deepseek41 saved before f260e64a9 cannot be read.

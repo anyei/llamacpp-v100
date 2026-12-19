@@ -436,3 +436,13 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   18.28 t/s (stock best on 2 cards 15.7-15.9). 3 layers per card run out of memory on prompts (the upload buffer).
   Fused HC pre stays on with two GPUs (the boundary op is placement, not missing support): synthetic V4.1 over 2 cards
   vs CPU NMSE 1.7e-12.
+
+- 2026-12-19 #165 LONG CONTEXT + FINAL SHAPES. 51,417-token document with two planted facts, greedy: ours and stock give
+  the same answer, 43 of 43 tokens, logprob diff mean 0.013; second question same content, 21 of 106 tokens the same.
+  Prefill 120.6 (stock 117.7, both -ub 8192), decode 12.99 (stock 10.70). Candidate-block selection now exercised.
+  -tb 96 with a drafter dropped decode to 7.4 t/s: verify steps (2-4 tokens) ran on the prompt threads. Fixed in
+  llama_context (up to 1 + n_rs_seq tokens per sequence = decode threads).
+  | shape | decode | 400-token prompt | 17k prompt | VRAM after |
+  |---|---|---|---|---|
+  | 1 card, DSpark, ub 4096 | 17.27 | 4.9 s | 98.5 t/s | 25.1 GB |
+  | 2 cards, 3 expert layers, DSpark, ub 4096 | 18.15 | 4.4 s | 108.9 t/s | 23.1 + 26.9 GB |

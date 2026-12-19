@@ -1988,7 +1988,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto t_compute_0 = ggml_time_us();
 
-    const auto status = graph_compute_on(sched_cur, res->get_gf(), ubatch.n_tokens > 1);
+    // with rollback snapshots (n_rs_seq > 0: a drafting target) a ubatch of up to 1 + n_rs_seq tokens per sequence is a
+    // verify step, i.e. decode: it gets the decode threads, not the prompt ones (#165: 7.4 vs 16.8 t/s with -t 36 -tb 96)
+    const uint32_t n_tokens_decode = cparams.n_rs_seq > 0 ? (1 + cparams.n_rs_seq)*std::max(1u, ubatch.n_seqs_unq) : 1;
+    const auto status = graph_compute_on(sched_cur, res->get_gf(), ubatch.n_tokens > n_tokens_decode);
     if (status != GGML_STATUS_SUCCESS && db_job) {
         // whatever was launched finishes first, then the job's missing rings are abandoned
         synchronize();
