@@ -19,11 +19,11 @@ need the user, list them here for later review. One commit per step. Bar: max sp
 | L2 GPU expert cache | measured | (plan log) | +~5 % at best, changes rounding: off by default |
 | L4a Volta small-K GEMV | done | a7e335192 | -1.2 ms/token GPU, exact |
 | P6 chat / tool calls | done | 9c1f39885 | renders = stock byte for byte, live tool calls OK |
-| L6 prefill | in progress | | see log |
-| P7/L7 DSpark | code done, offline gates pass, real-model runs queued | uncommitted | see log |
+| L6 prefill | in progress | | 17k prompt 60 -> 91 (`-ub 4096`) -> 119 t/s (`-ub 8192`); stock 66.9 at 2048 |
+| P7/L7 DSpark | done (tuning running) | e0d14e91b | acceptance 0.668 = stock; n-max 1 = +4 % (15.75 vs 15.12 t/s) |
 | Saved-state fix (found by the P7 gate) | done | f260e64a9 | exact continuation after a state load |
-| P8 vision | open | | |
-| L8 two V100s | open | | |
+| P8 vision | ported, compared with stock next | uncommitted | `tools/mtmd/models/deepseek41v.cpp` |
+| L8 two V100s | runs queued | | expert layers kept on the cards |
 
 Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, `-ngl 99 -cmoe -nr -fa on -t 36
 -C 0xFFFFFF000FFF --cpu-strict 1 --jinja`, container cpuset 0-95, `--ulimit memlock=-1`.
@@ -46,6 +46,16 @@ Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, 
   kernel move the placed expert pages.
 
 ## Log
+
+- 2026-12-19 night (3), box clock 03:45. Queue on 10.5.6.2 `~/bench165`, each waits for the one before: q3 (DSpark
+  confidence thresholds + tie check, q3.log) -> q5 (prompt time by size, experts on GPU vs CPU, q5.log) -> p8 (vision vs
+  stock, p8.log) -> q4 (expert layers on 1 and 2 cards, q4.log).
+  - L6 TRUE bottleneck (Nsight, 40 s inside a prefill): uploads active 75 % at 6.6 GB/s = the PCIe x8 link limit,
+    kernels 17 %. (nvidia-smi's "100 %" counted copies; the note in entry (1) that prefill is compute-bound is WRONG.)
+    Cost model that fits: every batch uploads the experts of the layers it runs, ~23 s when the prompt prune skips the
+    later layers, ~41 s for the last batch. So bigger batches win, and small last batches / short prompts pay the full
+    41 s. Page-locking and the stream ring give nothing (the ring may not engage; not checked).
+  - Server flag to adopt: `-b 8192 -ub 8192`.
 
 - 2026-12-19 night (2): P7 coded (design + independent review in impl doc 9c): rollback planes in the dsv4 cache (V4.1
   only), restore/snapshot + feature capture in deepseek41.cpp, the V4.1 drafter graph in dflash.cpp. Offline gate
