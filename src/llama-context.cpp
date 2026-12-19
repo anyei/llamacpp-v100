@@ -990,6 +990,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
+            // #165 L8: the HC pre op has no weights. where V4.1's lagged pre-mix crosses a layer split between two GPUs, the
+            // scheduler runs it on the GPU that holds its inputs - that is placement, not missing support
+            if (probe.op == LLM_FUSED_OP_DSV4_HC_PRE && device_fused && device_layer &&
+                    ggml_backend_dev_backend_reg(device_fused) == ggml_backend_dev_backend_reg(device_layer) &&
+                    ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",

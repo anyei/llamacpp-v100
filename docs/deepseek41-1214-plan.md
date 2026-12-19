@@ -426,3 +426,13 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   Uploads run at the PCIe x8 limit (6.6 GB/s) 75 % of the time. Time to the first token, experts on the GPU (upload) vs
   on the CPU (GGML_OP_OFFLOAD_MIN_BATCH): 50 tokens 10.6 -> 1.4 s, 200 19.0 -> 3.5, 400 19.5 -> 5.4, 800 25.5 -> 9.2,
   1600 29.4 -> 17.1, 3200 33.7 = 33.8. DECISION: cutoff 3200 tokens on this box.
+
+- 2026-12-19 #165 L6/L8 closing measurements, 1 V100 unless noted. 17k prompt: 149.4 t/s with -ub 8192 and
+  GGML_OP_OFFLOAD_MIN_BATCH=3200. CPU-route prompts with -tb 96 (all hardware threads): 200 tokens 3.0 s, 800 7.6,
+  3200 27.6, 4800 40.2 (GPU route 41.6) -> cutoff 4800. Rejected, no gain: CPU threads sharing both row queues in
+  prefill (115.0 vs 116.1 t/s), GGML_SCHED_PREFILL_STREAM, page-locking the experts (54.6 vs 60), --poll 100,
+  OMP_WAIT_POLICY=active.
+  Expert layers on the GPU: 1 card x 2 layers 15.51 t/s (+3 %). 2 cards, 4 layers + DSpark (drafter on card 1):
+  18.28 t/s (stock best on 2 cards 15.7-15.9). 3 layers per card run out of memory on prompts (the upload buffer).
+  Fused HC pre stays on with two GPUs (the boundary op is placement, not missing support): synthetic V4.1 over 2 cards
+  vs CPU NMSE 1.7e-12.
