@@ -2197,7 +2197,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 for (auto & buf : bufs) {
                     if (ggml_backend_buffer_is_host(buf.get())) {
                         const char * n = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf.get()));
-                        if (n && (strcmp(n, "CPU") == 0 || strncmp(n, "CPU_Mapped", 10) == 0)) {
+                        if (n && (strcmp(n, "CPU") == 0 || strncmp(n, "CPU_Mapped", 10) == 0 || strcmp(n, "CPU_NUMA") == 0)) {
                             host_bytes += ggml_backend_buffer_get_size(buf.get());
                         }
                     }
@@ -2411,7 +2411,9 @@ void llama_model::pin_host_weight_buffers() {
             // the plain CPU buffer type ("CPU") and the mapped-GGUF type ("CPU_Mapped", a separate buft); skip the
             // GPU's pinned host type (CUDA_Host: already page-locked) and the repacked / AMX extra types
             const char * buft_name = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf.get()));
-            if (buft_name == nullptr || (strcmp(buft_name, "CPU") != 0 && strncmp(buft_name, "CPU_Mapped", 10) != 0)) {
+            // #165: also the NUMA row-split expert buffer ("CPU_NUMA": anonymous, already resident and placed)
+            if (buft_name == nullptr || (strcmp(buft_name, "CPU") != 0 && strncmp(buft_name, "CPU_Mapped", 10) != 0 &&
+                                         strcmp(buft_name, "CPU_NUMA") != 0)) {
                 continue;
             }
             const size_t size = ggml_backend_buffer_get_size(buf.get());

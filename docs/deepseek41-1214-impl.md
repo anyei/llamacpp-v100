@@ -488,6 +488,26 @@ d <= n_rs_seq and both block phases; (3) real model: greedy text spec-on = spec-
 2-token batch may round differently: if a text differs, the first diverging token's logits margin is checked);
 (4) acceptance at n-max 1 ~0.67 (stock's); (5) decode t/s on the 10 prompts for n-max 1, 2, 3.
 
+P7 review (independent reviewer, 2026-12-19) - all folded in:
+- B1 the drafter is arch DFLASH, so the clamp-gate-before-SiLU rule (5 sites) misses it: one helper, keyed on the
+  drafter's `single_pass` (V4 drafts stay as they are; they have the same bug, noted separately).
+- B2 loader: new key `hyper_connection.single_pass`, hc_head_* only without it, `n_swa += 1` before the cache exists.
+- M3 `block_uniform` flag carried through `set_input_kq_mask` (default off).
+- M4 `update_rs_for_ubatches` is called once, in the batch ctor after the plans are built. If the compute fails, the
+  snapshots were never written: rs_max of those sequences goes to 0 so `seq_rm` refuses (stock has that hole).
+- M5 the fork tries `split_simple` first with one stream: skipped when n_rs_seq > 0.
+- M6 layer-input rows need their own batch permutation for np > 1 (stock `embd_batch_idxs`), plus the
+  row_floats == n_embd assert.
+- M7 the spec tree (`LLAMA_SPEC_TREE`) is refused for this arch (ranged seq_cp).
+- M8 order inside a ubatch: restore -> compress -> snapshot -> persist. A snapshot row that no batch token replaces
+  comes from plane 0 as it was BEFORE the persist.
+- M9 gates: compare the live compressor-state rows (bytes), not only logits, against a one-token-at-a-time run; plus a
+  bit-exact run with the same batch shape and other rejected tokens; d = 1..k, both parities, repeated rollbacks,
+  save/load with a rollback pending, np 2.
+- m10-14: get_kv/get_score = plane 0; lid plans with lid's own state size; reserve sizes; clear all planes; seq_cp
+  copies plane rs_idx[src]; keep_window at all three prune sites and zero features for a fully pruned slice; rope
+  without YaRN at three places; log1p keyed on the drafter's own single_pass; `sample_from_anchor = false` refused.
+
 ## 10. Sources
 
 `research/165/`: A-port-inventory, B-lapilli-basalt, C-other-engines (Strata's deleted dsv41 engine, leloch expert
