@@ -395,3 +395,17 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   DECISION: the fork's server keeps the template's default (drop earlier reasoning, as DeepSeek's encoder);
   --preserve-reasoning gives stock's default. reasoning_effort remap of stock skipped: this GGUF's template accepts
   none/minimal/low/medium/high/xhigh/max. VERDICT: P6 PASS.
+
+- 2026-12-19 #165 P7 GATE (DSpark for V4.1; design + review in impl doc 9c). Offline, synthetic models:
+  rs-rollback (research/165/p7): 153 random rounds (batch 1-4, reject 1..all), np 1 and np 2: state bytes and logits
+  identical between two runs with different rejected tokens, save/load with a rollback pending identical, 2e-9 from a
+  one-token-at-a-time run; two deliberate bugs are caught (one of them only by the state bytes). V4 / qwen4exp logits
+  hashes = master.
+  Real model, 1 V100, 10 P9 prompts x 300 tokens, greedy:
+  | run | t/s | acceptance | texts = draft off |
+  |---|---|---|---|
+  | draft off | 15.12 | | |
+  | n-max 1 | 15.75 (+4 %) | 0.668 (stock ~0.67) | 6 of 10 |
+  | n-max 2 | 15.29 (+1 %) | 0.563 | 2 of 10 |
+  The differing texts come from 2-3 token batches rounding differently (tie check queued). VRAM 19.2 GB with the
+  drafter. Confidence thresholds (--spec-draft-conf-min) queued.

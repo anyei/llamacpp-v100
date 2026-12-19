@@ -479,6 +479,9 @@ public:
     ggml_tensor * self_kq_mask_swa     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
     ggml_tensor * self_kq_mask_swa_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
 
+    // every query of a sequence uses the SWA mask row of its first token in the ubatch (V4.1 DSpark blocks, #165 P7)
+    bool swa_block_uniform = false;
+
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_v_rot = nullptr;
 
@@ -525,6 +528,11 @@ public:
         ggml_tensor * state_pos        = nullptr; // I32 [n_state]
         ggml_tensor * state_persist_src_idxs = nullptr; // I32 [n_state_persist]
         ggml_tensor * state_persist_dst_idxs = nullptr; // I32 [n_state_persist]
+        // #165 P7 rollback planes, nullptr when n_rs_seq == 0
+        ggml_tensor * state_restore_src_idxs  = nullptr; // I32 [n_state_rows]
+        ggml_tensor * state_restore_dst_idxs  = nullptr; // I32 [n_state_rows]
+        ggml_tensor * state_snapshot_src_idxs = nullptr; // I32 [n_state_rows*n_rs_seq]
+        ggml_tensor * state_snapshot_dst_idxs = nullptr; // I32 [n_state_rows*n_rs_seq]
         ggml_tensor * state_read_idxs  = nullptr; // I32 [ratio*n_state_write]
         ggml_tensor * state_write_idxs = nullptr; // I64 [n_state_write]
         ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]

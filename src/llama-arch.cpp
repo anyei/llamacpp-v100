@@ -280,6 +280,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_HYPER_CONNECTION_COUNT,                 "%s.hyper_connection.count"                 },
     { LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,   "%s.hyper_connection.sinkhorn_iterations"   },
     { LLM_KV_HYPER_CONNECTION_EPSILON,               "%s.hyper_connection.epsilon"               },
+    { LLM_KV_HYPER_CONNECTION_SINGLE_PASS,           "%s.hyper_connection.single_pass"           },
     { LLM_KV_HYPER_CONNECTION_LOW_RANK,              "%s.hyper_connection.low_rank"              },
 
     { LLM_KV_PLE_LAYERS,                             "%s.ple.layers"                             },
@@ -341,6 +342,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_TARGET_LAYERS,         "%s.target_layers"        },
     { LLM_KV_TARGET_HIDDEN_SIZE,    "%s.target_hidden_size"   },
     { LLM_KV_DFLASH_BLOCK_SIZE,       "%s.block_size"         },
+    { LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR, "%s.sample_from_anchor" },
     { LLM_KV_DFLASH_CONV_KERNEL_SIZE, "%s.conv_kernel_size"   },
     { LLM_KV_DFLASH_CONV_GROUP_SIZE,  "%s.conv_group_size"    },
     { LLM_KV_DFLASH_SELECTOR_RANK,    "%s.selector_rank"      },
@@ -1085,6 +1087,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_DEEPSEEK41: // #165 P7: snapshot planes in llama_kv_cache_dsv4
             return true;
         default:
             return false;

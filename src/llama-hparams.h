@@ -264,6 +264,7 @@ struct llama_hparams {
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
+    bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft (#165 P7): lagged pre-mix, no hc_head
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
 
     // DeepSeek-V4.1 (deepseek41): KV / top-k sharing across layers and candidate block selection

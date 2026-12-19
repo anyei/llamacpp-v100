@@ -562,8 +562,8 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                 memcpy(packed.data() + j * row_bytes, src + take[j] * row_bytes, row_bytes);
             }
 
-            // the fork keeps no rollback rows (upstream: + n_rs_seq)
-            const int64_t keep_window = (int64_t) model.hparams.n_swa;
+            // + n_rs_seq: a rollback moves the window back by that many rows
+            const int64_t keep_window = (int64_t) model.hparams.n_swa + (int64_t) mctx->get_n_rs_seq();
             const auto & output_pos   = mctx->get_output_pos();
             const auto & p_min        = mctx->get_p_min();
             if (!output_pos.empty() && !p_min.empty()) {
@@ -624,7 +624,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
         return false;
     }
     const int64_t n_slice_tokens = params.ubatch.n_tokens / n_stream;
-    const int64_t keep_window    = (int64_t) model.hparams.n_swa;
+    const int64_t keep_window    = (int64_t) model.hparams.n_swa + (int64_t) mctx->get_n_rs_seq();
     int64_t n_slice_rows_new     = n_slice_tokens;
     const bool new_can_prune = prune_enabled && mctx->get_raw()->get_n_write() == params.ubatch.n_tokens;
     if (new_can_prune) {
@@ -645,7 +645,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
-llama_model_deepseek41::graph::hc_mixes llama_model_deepseek41::graph::build_hc_mixes(
+llm_graph_context_dsv4_mla::hc_mixes llm_graph_context_dsv4_mla::build_hc_mixes(
         ggml_tensor * x,
         ggml_tensor * hc_fn,
         ggml_tensor * hc_scale,
@@ -842,10 +842,22 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * state_kv    = build_lora_mm(layer.attn_comp_wkv, cur);
             ggml_tensor * state_score = ratio > 1 ? build_lora_mm(layer.attn_comp_wgate, cur) : ggml_fill(ctx0, state_kv, 0.0f);
 
-            // the fork's compressor state has no rollback slots: all its rows are live state (upstream: restore
-            // + snapshot around n_rs_seq, ported with DSpark)
-            ggml_tensor * restored_kv    = comp_state->get_kv   (ctx0, il);
-            ggml_tensor * restored_score = comp_state->get_score(ctx0, il);
+            // #165 P7 rollback planes (n_rs_seq > 0): restore a pending rollback's plane -> read -> snapshot -> persist.
+            // the snapshot must read plane 0 as it was before the persist
+            ggml_tensor * all_kv    = nullptr;
+            ggml_tensor * all_score = nullptr;
+            ggml_tensor * restored_kv;
+            ggml_tensor * restored_score;
+            if (ci.state_restore_src_idxs) {
+                all_kv    = comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, comp_state->get_kv_all   (ctx0, il), ci.state_restore_src_idxs), ci.state_restore_dst_idxs, il);
+                all_score = comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, comp_state->get_score_all(ctx0, il), ci.state_restore_src_idxs), ci.state_restore_dst_idxs, il);
+                const int64_t n_state = comp_state->get_n_rows();
+                restored_kv    = ggml_view_2d(ctx0, all_kv,    all_kv->ne[0],    n_state, all_kv->nb[1],    0);
+                restored_score = ggml_view_2d(ctx0, all_score, all_score->ne[0], n_state, all_score->nb[1], 0);
+            } else {
+                restored_kv    = comp_state->get_kv   (ctx0, il);
+                restored_score = comp_state->get_score(ctx0, il);
+            }
 
             if (ci.state_write_idxs) {
                 const int64_t n_blocks = ci.state_write_pos->ne[0];
@@ -874,6 +886,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 comp_row_of[il] = row;
             }
 
+            if (ci.state_snapshot_src_idxs) {
+                ggml_tensor * snap_kv    = ggml_concat(ctx0, all_kv,    state_kv,    1);
+                ggml_tensor * snap_score = ggml_concat(ctx0, all_score, state_score, 1);
+                ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, snap_kv,    ci.state_snapshot_src_idxs), ci.state_snapshot_dst_idxs, il));
+                ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, snap_score, ci.state_snapshot_src_idxs), ci.state_snapshot_dst_idxs, il));
+            }
             ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, state_kv,    ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
             ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, state_score, ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
         }
@@ -1187,8 +1205,7 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & model, const
         }
     }
     const bool can_prune = prune_enabled && (inp_dsv4->mctx->get_raw()->get_n_write() == (uint32_t) n_tokens);
-    // the fork keeps no rollback rows (upstream: + n_rs_seq)
-    const int64_t keep_window = (int64_t) hparams.n_swa;
+    const int64_t keep_window = (int64_t) hparams.n_swa + (int64_t) inp_dsv4->mctx->get_n_rs_seq();
 
     int64_t n_slice_rows = n_slice_tokens;
     if (can_prune) {
@@ -1256,8 +1273,17 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & model, const
     for (int il = 0; il < n_layer; ++il) {
         if (il == prune_layer_id + 1 && can_prune && (n_slice_rows < n_slice_tokens || need_raw_mask)) {
             if (n_slice_rows == 0) {
-                // no row survives (no output in this ubatch): only feed the mirrors of the remaining layers
+                // no row survives (no output in this ubatch): only feed the mirrors of the remaining layers; the
+                // drafter's features of these rows are zeros (they lie outside its window)
+                ggml_tensor * zero_layer_inp = nullptr;
                 for (int jl = il; jl < n_layer; ++jl) {
+                    if ((size_t) jl < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[jl]) {
+                        if (!zero_layer_inp) {
+                            zero_layer_inp = ggml_scale(ctx0, inp, 0.0f);
+                            ggml_build_forward_expand(gf, zero_layer_inp);
+                        }
+                        res->t_layer_inp[jl] = zero_layer_inp;
+                    }
                     const int64_t ratio  = hparams.dsv4_compress_ratios[jl];
                     const int32_t kv_src = hparams.dsv41_kv_src[jl];
                     if (ratio != 0 && inp_dsv4->mctx->get_comp_read_layer(jl) == jl && kv_src != jl && comp_row_of[kv_src]) {
@@ -1343,6 +1369,22 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & model, const
         if (e >= 0 && !engram_rows.empty()) {
             inpL = build_engram(model, inpL, engram_rows[e], il);
             cb(inpL, "engram_out", il);
+        }
+
+        // #165 P7 DSpark target features: the mean over the hc copies of the layer's input, after Engram
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            ggml_tensor * li = ggml_cont(ctx0, ggml_permute(ctx0, inpL, 1, 0, 2, 3)); // [hc, n_embd, n_rows]
+            li = ggml_reshape_2d(ctx0, ggml_mean(ctx0, li), n_embd, n_rows);
+            if (n_rows < n_tokens) {
+                // the prompt prune cut this ubatch's older rows: pad them back as zeros
+                const int64_t offset = n_slice_tokens - n_slice_rows;
+                li = ggml_reshape_3d(ctx0, li, n_embd, n_slice_rows, n_stream);
+                li = ggml_pad_ext(ctx0, li, 0, 0, offset, 0, 0, 0, 0, 0);
+                li = ggml_reshape_2d(ctx0, li, n_embd, n_tokens);
+            }
+            res->t_layer_inp[il] = li;
+            cb(li, "layer_inp", il);
+            ggml_build_forward_expand(gf, li);
         }
 
         ggml_tensor * residual = inpL;

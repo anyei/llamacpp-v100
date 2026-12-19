@@ -2356,6 +2356,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
     output_swaps.clear();
+    layer_inp_batch_idxs.clear();
 
     sched_reserve();
 
@@ -2566,6 +2567,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        if (!cparams.embeddings_layer_inp.empty() && std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) != cparams.embeddings_layer_inp.end()) {
+            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+            GGML_ASSERT(layer_inp_batch_idxs.size() == (size_t) n_tokens_prev);
+            layer_inp_batch_idxs.insert(layer_inp_batch_idxs.end(), ubatch.data->batch_idxs.begin(), ubatch.data->batch_idxs.end());
+        }
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -2843,6 +2849,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(nfloats % n_tokens == 0);
 
         const size_t row_floats = nfloats / n_tokens;
+        GGML_ASSERT(row_floats == model.hparams.n_embd);
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
@@ -2878,16 +2885,6 @@ void llama_context::output_reorder() {
             }
         }
 
-        if (embd_layer_inp.size() > 0) {
-            for (int lid = 0; lid < (int) embd_layer_inp.size(); ++lid) {
-                if (embd_layer_inp[lid].size > 0) {
-                    for (uint64_t k = 0; k < n_embd; ++k) {
-                        std::swap(embd_layer_inp[lid].data[i0*n_embd + k], embd_layer_inp[lid].data[i1*n_embd + k]);
-                    }
-                }
-            }
-        }
-
         if (!sampling.samplers.empty()) {
             assert(sampling.logits.size > 0);
             assert(sampling.probs.size > 0);
@@ -2917,6 +2914,23 @@ void llama_context::output_reorder() {
     }
 
     output_swaps.clear();
+
+    // the layer inputs hold a row for every token of the batch, not for every output, so they have their own order: row
+    // i came from batch token layer_inp_batch_idxs[i] (#165 P7; the output swaps above were wrong for them whenever the
+    // ubatches interleaved sequences)
+    for (size_t i = 0; i < layer_inp_batch_idxs.size(); ++i) {
+        while (layer_inp_batch_idxs[i] != (int32_t) i) {
+            const int32_t j = layer_inp_batch_idxs[i];
+            GGML_ASSERT(j >= 0 && (size_t) j < layer_inp_batch_idxs.size());
+            for (auto & layer : embd_layer_inp) {
+                if (layer.has_data()) {
+                    std::swap_ranges(layer.data + i*n_embd, layer.data + (i + 1)*n_embd, layer.data + j*n_embd);
+                }
+            }
+            std::swap(layer_inp_batch_idxs[i], layer_inp_batch_idxs[j]);
+        }
+    }
+    layer_inp_batch_idxs.clear();
 }
 
 //

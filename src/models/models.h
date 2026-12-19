@@ -1119,6 +1119,20 @@ struct llama_model_deepseek32 : public llama_model_base {
 struct llm_graph_context_dsv4_mla : public llm_graph_context {
     llm_graph_context_dsv4_mla(const llm_graph_params & params) : llm_graph_context(params) {}
 
+    struct hc_mixes {
+        ggml_tensor * pre;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    // the pre / post / comb mixes of one sublayer (upstream build_hc_mixes)
+    hc_mixes build_hc_mixes(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const; // deepseek41 and its DSpark draft
+
     ggml_tensor * build_hc_weighted_sum(
             ggml_tensor * x,
             ggml_tensor * weights,
@@ -1317,20 +1331,6 @@ struct llama_model_deepseek41 : public llama_model_base {
     struct graph : public llm_graph_context_dsv4_mla {
         graph(const llama_model_deepseek41 & model, const llm_graph_params & params);
 
-        struct hc_mixes {
-            ggml_tensor * pre;
-            ggml_tensor * post;
-            ggml_tensor * comb;
-        };
-
-        // the pre / post / comb mixes of one sublayer (upstream build_hc_mixes)
-        hc_mixes build_hc_mixes(
-                ggml_tensor * x,
-                ggml_tensor * hc_fn,
-                ggml_tensor * hc_scale,
-                ggml_tensor * hc_base,
-                int il) const;
-
         ggml_tensor * build_engram(
                 const llama_model_deepseek41 & model,
                 ggml_tensor * x,
@@ -1450,6 +1450,14 @@ struct llama_model_dflash : public llama_model_base {
         void build_dsv4(const llama_model & model, ggml_tensor * inp_pos,
                 llm_graph_input_attn_kv * inp_attn, llm_graph_input_attn_kv_iswa * inp_attn_iswa,
                 bool use_iswa, ggml_tensor * inp_tokens, ggml_tensor * tok_embd);
+
+        // DeepSeek-V4.1 backbone decoder (#165 P7, stock graph_dsv41): single-pass HC, no hc_head, plain rope, no
+        // per-head q norm, and every query of the block shares the anchor's window
+        void build_dsv41(const llama_model & model, ggml_tensor * inp_pos,
+                llm_graph_input_attn_kv_iswa * inp_attn, ggml_tensor * inp_tokens, ggml_tensor * tok_embd);
+
+        // rope (or its inverse) at the plain base on the last n_rot dims (V4.1 draft)
+        ggml_tensor * build_rope_tail41(ggml_tensor * t, ggml_tensor * pos, bool inverse) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

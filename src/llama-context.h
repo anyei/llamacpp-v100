@@ -353,6 +353,9 @@ private:
 
     std::vector<swap_info> output_swaps;
 
+    // [n_tokens decoded so far] batch index of each embd_layer_inp row, undone by output_reorder() (#165 P7)
+    std::vector<int32_t> layer_inp_batch_idxs;
+
     ggml_backend_sched_ptr sched;
 
     bool sched_need_reserve = true;

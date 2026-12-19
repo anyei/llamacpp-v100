@@ -22,25 +22,34 @@ public:
             uint32_t        ratio,
             uint32_t        state_size,
             uint32_t        n_embd_state,
+            uint32_t        n_rs_seq,
             const char    * name,
         const llama_memory_i::layer_filter_cb & filter);
 
     void clear(llama_seq_id seq_id, bool data);
-    void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
+    // src_plane: the plane that holds the source's state (its pending rollback, 0 = current)
+    void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, uint32_t src_plane = 0);
     void apply_copies(const stream_copy_info & sc_info) const;
 
     uint32_t get_ratio()    const;
     bool     is_overlap()   const; // V4 CSA: state holds 2*ratio rows of 2x width
     uint32_t get_state_size() const;
     uint32_t get_n_stream() const;
+    uint32_t get_n_rs_seq() const;
+    uint32_t get_n_rows()   const; // rows of one plane (all streams)
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    void state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const;
+    void state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<uint32_t> & rs_idx) const;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     ggml_tensor * get_kv   (ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_score(ggml_context * ctx, int32_t il) const;
+
+    // #165 P7: every plane, [n_embd_state, get_n_rows()*(1 + n_rs_seq)]. plane 0 = the current state (get_kv), plane
+    // d = the state d tokens before the end of the sequence's last ubatch; cpy_* index into all planes
+    ggml_tensor * get_kv_all   (ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_score_all(ggml_context * ctx, int32_t il) const;
 
     ggml_tensor * cpy_kv   (ggml_context * ctx, ggml_tensor * cur, ggml_tensor * idxs, int32_t il) const;
     ggml_tensor * cpy_score(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * idxs, int32_t il) const;
@@ -60,6 +69,7 @@ private:
     const uint32_t state_size;
     const uint32_t n_embd_state;
     const uint32_t n_stream;
+    const uint32_t n_rs_seq;
 
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
 
@@ -94,6 +104,7 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_ubatch,
                      uint32_t   n_pad,
+                     uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse);
 
@@ -147,6 +158,13 @@ public:
 
     uint32_t get_n_seq_max() const;
 
+    // #165 P7 (as stock 6ffc54b77): partial seq_rm by up to n_rs_seq tokens, through snapshot planes of the compressor
+    // states. 0 (every arch but deepseek41) = no planes, partial removal refused as before
+    uint32_t get_n_rs_seq() const;
+    const std::vector<uint32_t> & get_rs_idx() const;
+    void rs_invalidate(const llama_ubatch & ubatch); // the ubatch is about to overwrite the snapshots
+    void rs_commit    (const llama_ubatch & ubatch); // it was computed: rollback consumed, snapshots valid
+
 private:
     llama_hparams hparams_raw;
     llama_hparams hparams_csa;
@@ -154,6 +172,11 @@ private:
     llama_hparams hparams_lid;
 
     const uint32_t n_seq_max;
+    const uint32_t n_rs_seq;
+
+    // [n_seq_max] pending rollback (plane to restore from, single use) and the largest valid one
+    std::vector<uint32_t> rs_idx;
+    std::vector<uint32_t> rs_max;
 
     // #165 V4.1 cross-layer sharing:
     // [n_layer] storage layer -> layer whose rows it holds (itself, or the source of a mirror)
@@ -286,6 +309,13 @@ public:
         std::vector<int32_t> state_persist_src_idxs;
         std::vector<int32_t> state_persist_dst_idxs;
 
+        // #165 P7, empty when n_rs_seq == 0. restore: the pending rollback's plane -> plane 0, before the graph reads
+        // it. snapshot: rows of [all planes | ubatch scratch] -> planes 1..n_rs_seq, before the persist above
+        std::vector<int32_t> state_restore_src_idxs;
+        std::vector<int32_t> state_restore_dst_idxs;
+        std::vector<int32_t> state_snapshot_src_idxs;
+        std::vector<int32_t> state_snapshot_dst_idxs;
+
         // Flattened source row ids used for state-backed commits. Source rows
         // index the graph-local [persistent_state | current_ubatch_scratch]
         // tensor. For overlapped compression the first half is previous rows
@@ -371,6 +401,8 @@ public:
     const std::vector<llama_pos> & get_output_pos() const;
     const std::vector<llama_pos> & get_p_min() const;
 
+    uint32_t get_n_rs_seq() const;
+
 private:
     size_t i_next = 0;
 
@@ -404,7 +436,7 @@ private:
 
     const llama_memory_status status;
 
-    const llama_kv_cache_dsv4 * kv = nullptr;
+    llama_kv_cache_dsv4 * kv = nullptr;
 
     std::vector<llama_pos> output_pos;
     std::vector<llama_pos> p_min;
