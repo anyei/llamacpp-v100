@@ -6,6 +6,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-row-reader.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1427,6 +1428,9 @@ struct llama_model::impl {
 
     std::vector<gather_range> gather_ranges;
 
+    // #165 L5: gather tables read with O_DIRECT instead of through the mapping (gather_direct())
+    std::vector<std::pair<const ggml_tensor *, std::unique_ptr<llama_row_reader>>> row_readers;
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
@@ -1953,7 +1957,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // kept local until the mappings exist: pimpl->gather_ranges must only ever hold ranges that
     // were checked against a live mapping, since everything downstream indexes one
     std::vector<impl::gather_range> nominated;
-    if (llama_mmap_random_mode_get() != LLAMA_MMAP_RANDOM_OFF) {
+    // a model that reads its gather tables with O_DIRECT nominates them whatever LLAMA_MMAP_RANDOM says: the loader
+    // must never stream them into the page cache
+    const bool direct_gather = gather_direct() && !use_mlock;
+    if (llama_mmap_random_mode_get() != LLAMA_MMAP_RANDOM_OFF || direct_gather) {
         for (const ggml_tensor * t : gather_tables()) {
             const auto * w = t ? ml.get_weight(ggml_get_name(t)) : nullptr;
             if (w) {
@@ -2121,6 +2128,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_INFO("%s: LLAMA_MMAP_RANDOM: %s advised for random access, %.2f MiB%s\n",
                     __func__, ggml_get_name(r.tensor), r.len / 1024.0 / 1024.0,
                     random_mode == LLAMA_MMAP_RANDOM_DROP ? ", dropped cached pages" : "");
+        }
+
+        // #165 L5: opened here, while the loader's file descriptors are still open
+        if (direct_gather) {
+            for (const auto & r : pimpl->gather_ranges) {
+                const ggml_tensor * t = r.tensor;
+                auto rd = llama_row_reader::open(ggml_get_name(t), ml.files[r.idx]->file_id(), r.offs,
+                        ggml_row_size(t->type, t->ne[0]), t->ne[1], t->data);
+                if (rd) {
+                    pimpl->row_readers.emplace_back(t, std::move(rd));
+                }
+            }
         }
     }
 
@@ -2365,6 +2384,16 @@ void llama_model::pin_host_weight_buffers() {
             if (size == 0 || base == nullptr) {
                 continue;
             }
+            // page-locking would read a direct-read table (#165 L5) into memory in full
+            bool holds_direct = false;
+            for (const auto & [t, rd] : pimpl->row_readers) {
+                holds_direct = holds_direct || ((const char *) t->data >= base && (const char *) t->data < base + size);
+            }
+            if (holds_direct) {
+                LLAMA_LOG_INFO("%s: %s buffer of %.2f GiB not page-locked: it holds a table read with O_DIRECT\n",
+                        __func__, buft_name, size / 1024.0 / 1024.0 / 1024.0);
+                continue;
+            }
             char * start = (char *) ((uintptr_t) base & ~(uintptr_t) (page - 1));
             char * end   = (char *) (((uintptr_t) (base + size) + page - 1) & ~(uintptr_t) (page - 1));
             if (register_fn(start, (size_t) (end - start))) {
@@ -2381,6 +2410,15 @@ void llama_model::pin_host_weight_buffers() {
     LLAMA_LOG_INFO("%s: GGML_CUDA_REGISTER_HOST: %zu host weight buffer(s) page-locked, %.2f GiB in %.1f s%s\n", __func__,
             n_bufs, n_bytes / 1024.0 / 1024.0 / 1024.0, (ggml_time_us() - t0) / 1e6,
             n_failed ? " (some refused, see above)" : "");
+}
+
+llama_row_reader * llama_model::row_reader(const struct ggml_tensor * t) const {
+    for (const auto & [tt, rd] : pimpl->row_readers) {
+        if (tt == t) {
+            return rd.get();
+        }
+    }
+    return nullptr;
 }
 
 void llama_model::prefetch_rows(const struct ggml_tensor * t, const int32_t * rows, size_t n_rows) const {

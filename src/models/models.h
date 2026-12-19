@@ -1301,6 +1301,9 @@ struct llama_model_deepseek41 : public llama_model_base {
         return { per_layer_tok_embd };
     }
 
+    // #165 L5: the Engram table is read with O_DIRECT into a private row cache (LLAMA_ENGRAM_DIRECT=0: page cache)
+    bool gather_direct() const override;
+
     // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host
     // (ggml has no int64 mul/xor/mod)
     int engram_index(int il) const;

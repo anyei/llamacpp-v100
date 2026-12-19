@@ -324,3 +324,21 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   KV at -c 72000 + compute = 11.3 GB (stock 13.5 GB). Keep >= 2.5 GB free (fork trap: prefill ring, decode-cache
   buffers, CUDA graphs). Left for GPU expert slots: ~18 GB without the drafter, ~10-12 GB with the 7.98 GB DSpark
   drafter on the GPU (its experts can stay on the CPU). By P9, 18 GB of ideal static cache = ~35 % hits.
+
+- 2026-12-18 night #165 HARDWARE + L0 + L5 (impl doc 9c). Node 0 keeps 7 DIMMs (user; slot P1-DIMMG1 fails training
+  with two sticks): likwid load_avx node0 38.7 GB/s, node1 123.7, node0->node1 50.1, node1->node0 14.0.
+  L0: repacked vs plain MXFP4 experts, node 1, -cmoe -t 48: same text (fe5d1a69), same speed (~10.4 t/s). PASS: the
+  plain layout costs nothing.
+  L5 (Engram rows with O_DIRECT, src/llama-row-reader.*, LLAMA_ENGRAM_DIRECT=0 = old path), 1 V100, -cmoe -t 48
+  -nr, node 1, experts in node-1 page cache:
+  | gate | old path | new path |
+  |---|---|---|
+  | 10 P9 prompts, texts | 10 shas | the same 10 shas |
+  | request 1 after load | 3.50-3.98 t/s, 32.7 M pages scanned | 10.09 t/s, 0 scanned, 0 major faults |
+  | requests 2-10 | 9.07-10.38 (2 reclaim dips) | 9.89-10.20, no reclaim |
+  | engram_kv-1 / -14 / logits sums | 2122.302246 / -6161.954590 / -36254.292969 | identical |
+  | -np 2, two at once (round 2) | b51154b2, 6eecefc2 | the same, in both rounds |
+  | prefill 17k tokens, -ub 2048 | 60.7 / 62.9 (2nd run warm) | 59.8 / 60.8 |
+  VERDICT: L5 PASS (G-exact). Costs: prefill ~2-3 % (row reads are serial in set_input: follow-up = overlap or a
+  bigger cache). Seen, NOT fixed: with -np 2 -ub 2048 the first round ran at 2-2.7 t/s on BOTH paths (first
+  touch of big host compute buffers on a node with ~300 MB free?) - next item.

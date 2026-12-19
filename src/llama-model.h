@@ -602,6 +602,8 @@ bool llama_kv_worker_host_enabled();
 bool llama_rpc_dev_is_worker_cpu(ggml_backend_dev_t dev);
 ggml_backend_dev_t llama_rpc_kv_annex_for(ggml_backend_dev_t layer_dev);
 
+struct llama_row_reader;
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -759,6 +761,13 @@ struct llama_model {
     // nominated by the model, not guessed from size: a big host-resident tensor read in full,
     // such as token_embd on a CPU-only run, wants the readahead this takes away.
     virtual std::vector<const struct ggml_tensor *> gather_tables() const { return {}; }
+
+    // #165 L5: true if the model reads its gather tables with O_DIRECT (llama_row_reader) rather than through the
+    // mapping. the tables are then always nominated (never streamed in at load) and never page-locked.
+    virtual bool gather_direct() const { return false; }
+
+    // the O_DIRECT reader of a gather table, or nullptr if it is read through the mapping (or not a gather table)
+    struct llama_row_reader * row_reader(const struct ggml_tensor * t) const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;

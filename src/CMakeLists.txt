@@ -37,6 +37,7 @@ add_library(llama
             llama-memory-hybrid-kpool.cpp
             llama-memory-recurrent.cpp
             llama-mmap.cpp
+            llama-row-reader.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp

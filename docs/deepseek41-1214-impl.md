@@ -261,6 +261,111 @@ retain its quality. so based your decisions around this. do a commit per step on
   check use the fork's equivalents (identical for consecutive positions; vision re-checked at P8).
 - The P2 decode gate moves to P3 (it needs the graph).
 
+## 9c. Lever measurements and designs (2026-12-18)
+
+### Hardware, final (user decision: keep 7 sticks on node 0, slot P1-DIMMG1 stays dead)
+
+likwid-bench `load_avx`, 24 physical cores, 8 GB arrays:
+
+| Reader cores -> memory | GB/s |
+|---|---|
+| node 0 -> node 0 | 38.7 (38.6 with 8 cores: a ceiling, not a core limit) |
+| node 1 -> node 1 | 123.7 |
+| node 0 -> node 1 | 50.1 |
+| node 1 -> node 0 | 14.0 |
+
+Cause: with 7 DIMMs the BIOS interleaves node 0 in 2-DIMM blocks (e820: 3 x 64 GiB + 1 x 32 GiB), so any address
+range is served by 1-2 channels. Slot G1 fails training with two different sticks (BERT "DIMM Locate: P0G0 ...
+physical memory map-out event"). L1's split uses these numbers (~76/24).
+
+### L0 result: repack buys nothing
+
+Our build, `-cmoe -t 48`, cpuset node 1, experts preloaded into node-1 page cache, probe3 (352 tokens, 3 runs x 2):
+
+| Layout | t/s (non-stalled runs) | text sha |
+|---|---|---|
+| repacked MXFP4 (default) | 10.16-10.45 | fe5d1a69 |
+| plain (`-nr`) | 9.43-10.39 | fe5d1a69 |
+
+Same text, same speed. So the plain layout that the MoE cache, the doorbell and L1 need costs nothing. One run in
+three ran at ~4 t/s in both layouts: that is L5.
+
+### L5 diagnosis: Engram rows through the page cache
+
+The Engram table is 208.9 GB (shard 8), the experts 289 GB; RAM is 472 GiB, so the table never fits next to the
+experts. One server, counters per request (`~/bench165/l5.sh`):
+
+| Run | Request | t/s | server major faults | kswapd pages scanned / stolen |
+|---|---|---|---|---|
+| same prompt x 6 | 1 | 3.98 | 801 | 32.7 M / 56 k |
+| | 2-6 | 10.41-10.44 | 0-166 | 0 |
+| 10 different prompts | 1 | 3.50 | 276 | 32.7 M / 60 k |
+| | 2-5, 7, 8, 10 | 9.89-10.38 | 136-1,215 | 0 |
+| | 6, 9 | 9.07-9.22 | 771-1,086 | ~2 M / 144 k |
+
+Each new text needs Engram rows that are not in memory. They come from the NVMe through the page cache. Node 1
+has ~300 MB free (page cache full of experts), so each read needs reclaim. kswapd1 runs on the cores our 48
+compute threads use; the first reclaim after load scans ~125 GB of LRU to free 220 MB (the first request runs at
+1/3 speed), later ones cost ~10 % (the "tail stalls" of section 2).
+
+### L5 design: Engram rows read with O_DIRECT (Lapilli's way)
+
+- At load (`load_arch_tensors`, POSIX only): if the table is a CPU tensor read from a file, open that shard a
+  second time with `O_DIRECT` (via `/proc/self/fd/<fd>`, no path needed) and keep the table's file offset, row
+  size (272 B for Q8_0 x 256) and row count. Any failure (no O_DIRECT, not a file, table on a GPU, `--no-mmap`):
+  the old path, logged once.
+- The graph no longer gathers from the table. Each Engram layer gets an F32 input `engram_rows-<il>`
+  [head_dim*n_heads, n_tokens]. `set_input` hashes the ids as today, then fills it:
+  - unique rows across both Engram layers (decode: 16 ids/token);
+  - a row cache (open addressing, 262,144 rows x 272 B = 68 MiB, CLOCK eviction) holds the raw Q8_0 bytes;
+  - misses: one aligned read of the 4 KiB block(s) that cover the row (a row crosses a block edge at most once:
+    8 KiB), spread over a pool of 16 reader threads (NVMe latency ~80-100 us; 16 misses per decode token = one
+    round, ~0.1-0.2 ms; a 4096-token prefill = ~65 k rows, ~0.5 s at ~150 k IOPS);
+  - dequantized with ggml's own Q8_0 `to_float` (the function CPU `get_rows` calls), so the values are
+    bit-identical: G-exact.
+- The table's mapped pages are never touched, so it never enters the page cache, and decode allocates nothing.
+- Kill switch: `LLAMA_ENGRAM_DIRECT=0` keeps the old path. Default on for deepseek41 only. The input-class
+  `can_reuse` checks the new tensors exactly as it checked `engram_ids`.
+- Gates: (1) G-exact: same text sha as the old path on the probe prompt and the 10 P9 prompts (same server
+  flags); (2) KL on the 2k chunk vs the old path = 0; (3) speed: request 1 after load and the 10-prompt run, with
+  kswapd/major-fault counters, expect no scan storm and 10.2-10.4 t/s on every request; (4) prefill t/s at 4k
+  not below the old path by more than the read time.
+- Out of scope here: experts still live in the page cache until L1 moves them to per-node anonymous buffers
+  (D3). The layer-0 anomaly is measured after this lands.
+
+### L5 review (independent reviewer, 2026-12-18) and what changed
+
+Baseline facts checked first:
+- The baseline runs had `LLAMA_MMAP_RANDOM=1`: the table is left out of the load prefetch, its range is
+  `MADV_RANDOM` (no fault readahead), and rows get per-page `WILLNEED`. So the old path was already the best
+  page-cache path.
+- A/B on the first request after load: when the probe prompt's rows were already in the page cache (from earlier
+  runs), request 1 ran at 9.35 and 10.12 t/s, with 0 major faults and 83 k / 0 pages scanned. With uncached rows
+  it ran at 3.50-3.98 with 32.7 M pages scanned. The ~44 k minor faults happen in both cases and are harmless. So
+  the storm is the Engram reads needing new node-1 pages, not first touch of other buffers.
+
+Findings folded in:
+1. The table must never be touched by the loader: in direct mode it is always nominated as a gather table (no
+   load prefetch, whatever `LLAMA_MMAP_RANDOM` says), skipped by `GGML_CUDA_REGISTER_HOST` and mlock, and
+   `prefetch_rows` is not called for it.
+2. Decide after load, not in `load_arch_tensors`: at the end of `load_tensors`, once the gather ranges are
+   checked against live mappings (so the table really sits in a CPU_Mapped buffer, `-ot` and `--no-mmap`
+   included), and while the loader's file descriptors are still open (the mapping's saved fd is the loader's,
+   closed after load). The reader reopens `/proc/self/fd/<fd>` with `O_DIRECT`. If the reader cannot be opened,
+   the graph keeps the old `get_rows`, logged once. `--mlock` keeps the old path. `--direct-io` loading (mmap
+   off) loads the table into RAM.
+3. Reads: alignment from `statx(STATX_DIOALIGN)`, else `st_blksize`, else 4096. Loop on `EINTR` and short reads.
+   A row may span two blocks. Any read error (`EIO`, `EINVAL`, ...) copies that row from the mapping instead,
+   which gives the same bytes, and is logged once.
+4. Threads: the reader (row cache plus reader pool) sits behind one mutex. It is one object per model, and
+   `set_input` calls from several contexts take turns. CLOCK eviction happens only under the lock. The DSpark
+   drafter is a separate GGUF with no Engram table. The reader threads block in `pread`. They cannot avoid
+   node-1 cores when the container is pinned to node 1, but they sleep while the IO is in flight.
+5. Load-time self-check, on by default and cheap: 64 rows (first, last, rows that span a block, random ones)
+   read with O_DIRECT and compared with `memcmp` against the mapping. A mismatch logs and falls back.
+6. Extra gates: an `engram_rows` tensor dump on both paths (equal), and `-np 2` with two requests at once
+   (both texts equal to their single-slot runs).
+
 ## 10. Sources
 
 `research/165/`: A-port-inventory, B-lapilli-basalt, C-other-engines (Strata's deleted dsv41 engine, leloch expert

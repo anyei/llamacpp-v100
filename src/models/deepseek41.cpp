@@ -7,6 +7,7 @@
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-row-reader.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -273,6 +274,10 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+bool llama_model_deepseek41::gather_direct() const {
+    return llama_row_reader_enabled();
+}
+
 // Engram n-gram hash (engram.py NgramHashState.forward)
 int llama_model_deepseek41::engram_index(int il) const {
     if (hparams.ple_n_heads == 0 || !hparams.is_ple(il)) {
@@ -412,7 +417,9 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
+    // one per Engram layer: the row ids (page-cache path, gathered in the graph) or the gathered F32 rows (O_DIRECT path)
     std::vector<ggml_tensor *> engram_ids;
+    std::vector<ggml_tensor *> engram_rows;
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
 
@@ -435,6 +442,42 @@ private:
 };
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
+    if (!engram_rows.empty()) {
+        // #165 L5: the rows come from the O_DIRECT reader, dequantized with the same to_float the CPU get_rows uses
+        std::vector<llama_token> prev;
+        mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
+        llama_row_reader * rd = model.row_reader(model.per_layer_tok_embd);
+        GGML_ASSERT(rd != nullptr);
+        const ggml_type  type = model.per_layer_tok_embd->type;
+        const int64_t    hd   = model.per_layer_tok_embd->ne[0];
+        const size_t     rb   = rd->row_bytes();
+        const auto to_float = ggml_get_type_traits(type)->to_float;
+        GGML_ASSERT(type == GGML_TYPE_F32 || to_float != nullptr);
+        std::vector<std::vector<int32_t>> ids(engram_rows.size());
+        std::vector<int32_t> all;
+        for (size_t e = 0; e < engram_rows.size(); ++e) {
+            model.engram_hash((int) e, *ubatch, prev, ids[e]);
+            all.insert(all.end(), ids[e].begin(), ids[e].end());
+        }
+        std::vector<uint8_t> raw(all.size()*rb);
+        rd->read(all.data(), all.size(), raw.data());
+        std::vector<float> rows;
+        size_t k = 0;
+        for (size_t e = 0; e < engram_rows.size(); ++e) {
+            rows.resize(ids[e].size()*hd);
+            for (size_t i = 0; i < ids[e].size(); ++i, ++k) {
+                if (type == GGML_TYPE_F32) {
+                    memcpy(rows.data() + i*hd, raw.data() + k*rb, hd*sizeof(float));
+                } else {
+                    to_float(raw.data() + k*rb, rows.data() + i*hd, hd);
+                }
+            }
+            if (engram_rows[e]->buffer) {
+                ggml_backend_tensor_set(engram_rows[e], rows.data(), 0, rows.size()*sizeof(float));
+            }
+        }
+    }
+
     if (!engram_ids.empty()) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
@@ -564,8 +607,11 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     for (auto * t : engram_ids) {
         res &= t->ne[0] == (int64_t) model.hparams.ple_n_heads*params.ubatch.n_tokens;
     }
+    for (auto * t : engram_rows) {
+        res &= t->ne[0] == (int64_t) model.hparams.ple_n_heads*model.hparams.ple_head_dim && t->ne[1] == (int64_t) params.ubatch.n_tokens;
+    }
     // an embedding ubatch builds no Engram inputs, a token ubatch does
-    res &= engram_ids.empty() == (params.ubatch.token == nullptr || model.hparams.ple_n_heads == 0);
+    res &= (engram_ids.empty() && engram_rows.empty()) == (params.ubatch.token == nullptr || model.hparams.ple_n_heads == 0);
     if (cand_pin) {
         const auto & plan = cand_plan(params.ubatch);
         const int64_t bs = model.hparams.dsv41_cand_block_size;
@@ -1162,13 +1208,22 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & model, const
         if (!hparams.is_ple(il)) {
             continue;
         }
-        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
-        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
-        ggml_set_input(ids);
-        inp41->engram_ids.push_back(ids);
+        ggml_tensor * rows;
+        if (model.row_reader(model.per_layer_tok_embd)) {
+            // #165 L5: gathered on the host from the O_DIRECT reader; same shape and values as the get_rows below
+            rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+            ggml_set_name(rows, ("engram_rows_in-" + std::to_string(il)).c_str());
+            ggml_set_input(rows);
+            inp41->engram_rows.push_back(rows);
+        } else {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
+            ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+            ggml_set_input(ids);
+            inp41->engram_ids.push_back(ids);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
-        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+            rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+            rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+        }
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
         engram_rows.push_back(rows);
