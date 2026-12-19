@@ -1,5 +1,6 @@
 // TASKS #154 item 3: the MoE doorbell - see llama-moe-doorbell.h
 #include "llama-moe-doorbell.h"
+#include "llama-numa-split.h"
 
 #include "llama-arch.h"
 #include "llama-impl.h"
@@ -132,12 +133,31 @@ std::unique_ptr<llama_moe_doorbell> llama_moe_doorbell::create(const llama_moe_c
         s.layer.down             = l->down_src;
         s.layer.limit            = l->il >= 0 ? model.hparams.swiglu_clamp_exp[l->il] : 0.0f;
         s.layer.gate_clamp_first = gate_clamp_first;
+        // #165 L1: experts row-split across NUMA nodes (the CPU_NUMA buffer) are served node by node
+        if (llama_numa_split_buft() && l->up_src->buffer && ggml_backend_buffer_get_type(l->up_src->buffer) == llama_numa_split_buft() &&
+                l->gate_src->buffer && ggml_backend_buffer_get_type(l->gate_src->buffer) == llama_numa_split_buft() &&
+                l->down_src->buffer && ggml_backend_buffer_get_type(l->down_src->buffer) == llama_numa_split_buft() &&
+                llama_numa_split_rows(l->up_src) == llama_numa_split_rows(l->gate_src)) {
+            s.layer.split_gu   = (int32_t) llama_numa_split_rows(l->up_src);
+            s.layer.split_down = (int32_t) llama_numa_split_rows(l->down_src);
+            db->numa_ = true;
+        }
         db->by_layer[l] = (int32_t) db->slots.size();
         db->slots.push_back(s);
     }
     db->work.reserve(db->n_embd_, db->n_ff_, T, U, max_xq, max_aq);
 
     const int n_threads = params.mode == 2 ? 1 : std::max(1, params.n_threads);
+    if (db->numa_ && n_threads >= 2) {
+        // threads [0, nf) pinned to the fast node, the rest to the slow one (LLAMA_MOE_DOORBELL_FAST_THREADS, default 2/3)
+        int nf = (2*n_threads + 1)/3;
+        if (const char * e = getenv("LLAMA_MOE_DOORBELL_FAST_THREADS")) {
+            nf = atoi(e);
+        }
+        db->nf_ = std::min(std::max(nf, 1), n_threads - 1);
+        LLAMA_LOG_INFO("%s: MoE doorbell: NUMA split experts, %d threads on node %d, %d on node %d\n", __func__,
+                db->nf_, llama_numa_split_config().fast_node, n_threads - db->nf_, llama_numa_split_config().slow_node);
+    }
     db->params.n_threads = n_threads;
     for (int i = 0; i < n_threads; ++i) {
         db->threads.emplace_back([p = db.get(), i] { p->worker(i); });
@@ -280,6 +300,9 @@ void llama_moe_doorbell::barrier() {
 }
 
 void llama_moe_doorbell::worker(int ith) {
+    if (nf_ > 0) {
+        llama_numa_split_pin_thread(ith < nf_ ? llama_numa_split_config().fast_node : llama_numa_split_config().slow_node);
+    }
     uint64_t my_job = 0, my_go = 0;
     while (wait_job(my_job)) {
         const job_t & j = jobs[my_job % JOB_CAP];
@@ -362,11 +385,11 @@ bool llama_moe_doorbell::serve(int ith, int32_t slot, uint32_t step, int64_t job
     } else {
         work.quantize(s.layer, (const float *) (s.base + off_x), T, ith, nth);
         barrier();
-        work.gate_up(s.layer, ith, nth);
+        work.gate_up(s.layer, ith, nth, nf_);
         barrier();
         work.act(s.layer, ith, nth);
         barrier();
-        work.down(s.layer, T, partial, ith, nth);
+        work.down(s.layer, T, partial, ith, nth, nf_);
     }
     barrier();
 

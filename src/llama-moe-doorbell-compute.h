@@ -20,6 +20,9 @@ struct llama_moe_db_layer {
     const ggml_tensor * down = nullptr; // [n_ff, n_embd, n_expert]
     float limit            = 0.0f;      // SwiGLU clamp of this layer (0 = none)
     bool  gate_clamp_first = false;     // DeepSeek-V4: clamp the gate BEFORE SiLU; otherwise clamp SiLU(gate)
+    // #165 L1: rows [0, split) of every expert sit on the fast NUMA node (0 = not split); gate/up share n_ff rows
+    int32_t split_gu   = 0;
+    int32_t split_down = 0;
 };
 
 struct llama_moe_db_miss {
@@ -44,12 +47,14 @@ struct llama_moe_db_work {
     // the miss list of one request; false = a corrupt request (row count or expert id out of range)
     bool collect(const llama_moe_db_layer & L, const int32_t * ids, const float * w, int32_t T);
 
-    // the phases, for thread ith of nth (the caller puts a barrier between them)
+    // the phases, for thread ith of nth (the caller puts a barrier between them). nf (#165 L1): threads [0, nf) run on
+    // the fast NUMA node and take the rows below the layer's split, the others the rest; 0 = split by index only.
+    // Every value is the same vec_dot either way: the partition never changes the result
     void quantize(const llama_moe_db_layer & L, const float * x, int32_t T, int ith, int nth);
-    void gate_up (const llama_moe_db_layer & L, int ith, int nth);
+    void gate_up (const llama_moe_db_layer & L, int ith, int nth, int nf = 0);
     void act     (const llama_moe_db_layer & L, int ith, int nth);
     // out [T][n_embd]: every row of every request row written (zero where a row has no miss)
-    void down    (const llama_moe_db_layer & L, int32_t T, float * out, int ith, int nth);
+    void down    (const llama_moe_db_layer & L, int32_t T, float * out, int ith, int nth, int nf = 0);
 };
 
 // the largest quantized row of a tensor's vec_dot input for rows of n values (0 = no CPU dot product for this type)

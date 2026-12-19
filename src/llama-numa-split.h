@@ -33,6 +33,9 @@ int64_t llama_numa_split_rows(const struct ggml_tensor * t);
 // that node's rows. returns false if the threads could not be pinned to a node (the pages then land wherever)
 bool llama_numa_split_place(const struct ggml_tensor * const * tensors, size_t n);
 
+// pin the calling thread to the CPUs of a node this process may use; false if there are none
+bool llama_numa_split_pin_thread(int node);
+
 // file plumbing for the split tensors' data, which never goes through the mapping:
 // drop the page cache of a file range (POSIX_FADV_DONTNEED; the range must not be mapped by this process)
 void llama_numa_split_drop_cache(int fd, size_t off, size_t len);

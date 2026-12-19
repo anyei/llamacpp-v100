@@ -359,3 +359,18 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   DECISION (user's standing go): LLAMA_NUMA_SPLIT=1,0.82 with -t 36 -C 0xFFFFFF000FFF --cpu-strict 1 on this box
   (+50 % decode). Node 0 delivers less than its standalone 38.7 GB/s under the real load, so the best fraction is
   above the bandwidth ratio. VERDICT: L1 PASS (G-exact).
+
+- 2026-12-19 #165 L2/L3 on top of L1 (split 1,0.82, 36 pinned threads, -cmoe -nr, --moe-cache 15000, 10 P9 prompts):
+  | run | t/s | note |
+  |---|---|---|
+  | split only (L1) | 15.11-15.43 | exact reference |
+  | cache, LRU fills | 13.75-14.27 | fills (CPU-staged copies) cost more than they win |
+  | cache + doorbell (old executor) | 12.18-12.97 | executor not NUMA-aware |
+  | cache seeded from the P9 profile, no fills (STEP_MB=0) | 15.38-16.69 | hit 31.4 % (profile = these prompts: best case) |
+  | seeded + fills | 14.73-16.07 | hit 30.2 % |
+  | seeded, no fills, doorbell, OLD executor | 11.05-13.59 | |
+  | seeded, no fills, doorbell, NUMA-aware executor | 14.23-16.52 | same 10 shas as the old executor |
+  Doorbell counters: wait 27.7 ms + work 35.6 ms per token (4.15 missed experts/layer, ~3.1 GB at ~88 GB/s).
+  Cache runs change the text (GPU vs CPU rounding, G-ref). DECISION: default stays split-only (exact); the cache
+  is revisited after L4 shrinks the GPU part. Prefill 17k with the split: 60.4 t/s (one run; run 2 cut by the next
+  leg's cleanup).

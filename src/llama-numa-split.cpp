@@ -198,6 +198,24 @@ bool llama_numa_split_place(const ggml_tensor * const * tensors, size_t n) {
 #endif
 }
 
+bool llama_numa_split_pin_thread(int node) {
+#if defined(__linux__)
+    const std::vector<int> cpus = ns_node_cpus(node);
+    if (cpus.empty()) {
+        return false;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) {
+        CPU_SET(c, &set);
+    }
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
+    GGML_UNUSED(node);
+    return false;
+#endif
+}
+
 void llama_numa_split_drop_cache(int fd, size_t off, size_t len) {
 #if defined(__linux__)
     posix_fadvise(fd, (off_t) off, (off_t) len, POSIX_FADV_DONTNEED);
