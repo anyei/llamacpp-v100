@@ -40,12 +40,26 @@ Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, 
 
 ## For the user to do or decide
 
-- CPU governor is `schedutil`. If the clock samples below show it costs speed, test
-  `sudo cpupower frequency-set -g performance` (needs sudo, reversible).
+- **CPU governor**: it does cost speed (cores average 2.6 of 3.35 GHz while decoding). Try
+  `sudo cpupower frequency-set -g performance` (reversible: `-g schedutil`), then re-measure decode.
 - Keep `kernel.numa_balancing=0` (/etc/sysctl.d/99-numa-balancing.conf, set 2026-12-09): turning it on would let the
   kernel move the placed expert pages.
 
 ## Log
+
+- 2026-12-19 night (4), box clock 04:36. Queue: q4 (two cards) -> q5b (prompt size) -> q6 (KL of 1/2/4-token steps)
+  -> p8b (vision, ours; stock's answers in p8-stock.json) -> q7 (--poll 100, best DSpark settings, two cards).
+  - DSpark, 10 prompts (off = 15.12 / 14.94): n-max 1 conf 0.5 = 16.22; n-max 1 conf 0.7 = 15.79; **n-max 3 conf 0.7 =
+    16.70 t/s (+11 %)**. 5 of 10 n-max 1 texts differ from draft-off; only 2 of the 5 are near ties (logprob gap 0.03,
+    0.06; others 0.39-0.68, and at 2 of those the plain run disagrees with its own recomputation). NOT settled: q6
+    measures it properly.
+  - Expert layers on the GPU: 1 card, 2 layers (`-ncmoe 38`, 25.0 GB): 15.51 t/s (+3 %). 2 cards, 6 layers: ~16.1, but
+    out of memory on a longer prompt (the upload buffer needs +4.6 GB at `-ub 2048`): keep 2 layers per card.
+    On 2 cards the fused HC pre kernel turns itself off (layer 21 boundary): small loss, to fix.
+  - CPU clocks while decoding: cores average ~2.6 GHz, some at 1.5, max 3.35 (governor schedutil). Each layer waits for
+    its slowest thread. `--poll 100` is being tested; the real fix needs the user's sudo (below).
+  - One of my test scripts used port 8399 (the user's llama-launcher): two POST /tokenize requests got HTTP 400, nothing
+    was loaded or changed. Moved to 8411.
 
 - 2026-12-19 night (3), box clock 03:45. Queue on 10.5.6.2 `~/bench165`, each waits for the one before: q3 (DSpark
   confidence thresholds + tie check, q3.log) -> q5 (prompt time by size, experts on GPU vs CPU, q5.log) -> p8 (vision vs
