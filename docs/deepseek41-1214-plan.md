@@ -374,3 +374,11 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   Cache runs change the text (GPU vs CPU rounding, G-ref). DECISION: default stays split-only (exact); the cache
   is revisited after L4 shrinks the GPU part. Prefill 17k with the split: 60.4 t/s (one run; run 2 cut by the next
   leg's cleanup).
+
+- 2026-12-19 #165 L4 profile (Nsight, split-only decode, ~416 tokens): GPU kernels 25.0 ms/token, 2,618 launches.
+  Q8_0 GEMV 12.7 ms (~8.0 GB/token at ~630 GB/s; the wide ones at 820-840 GB/s, the short-K/small ones at
+  380-600), flash attention 2.0, F32 GEMV 1.3 (router + HC fn at ~350 GB/s), rms_norm 1.6, HC fused 1.3, rest ~6
+  (small element-wise kernels). Doorbell wait 27.7 ms/token agrees.
+  L4a (GGML_CUDA_SMALLK2, default on): Volta small-K rows-per-block also for rows of two block passes. attn_q_b
+  (32768 x 1280) 3.48 -> 2.32 ms/token. Exact (eval-callback sums identical: each row's sum order depends only on
+  nwarps and the thread layout). PASS.
