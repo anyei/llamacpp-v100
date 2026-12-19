@@ -19,11 +19,11 @@ need the user, list them here for later review. One commit per step. Bar: max sp
 | L2 GPU expert cache | measured | (plan log) | +~5 % at best, changes rounding: off by default |
 | L4a Volta small-K GEMV | done | a7e335192 | -1.2 ms/token GPU, exact |
 | P6 chat / tool calls | done | 9c1f39885 | renders = stock byte for byte, live tool calls OK |
-| L6 prefill | in progress | | 17k prompt 60 -> 91 (`-ub 4096`) -> 119 t/s (`-ub 8192`); stock 66.9 at 2048 |
-| P7/L7 DSpark | done (tuning running) | e0d14e91b | acceptance 0.668 = stock; n-max 1 = +4 % (15.75 vs 15.12 t/s) |
+| L6 prefill | measured, config only | | 17k prompt 60 -> 149 t/s (`-ub 8192` + cutoff 3200); 50-token prompt 10.6 -> 1.4 s |
+| P7/L7 DSpark | done | e0d14e91b | 16.70-16.82 t/s (+11 %) with `--spec-draft-n-max 3 --spec-draft-conf-min 0.7`; no quality change (KL at the rounding floor) |
 | Saved-state fix (found by the P7 gate) | done | f260e64a9 | exact continuation after a state load |
-| P8 vision | ported, compared with stock next | uncommitted | `tools/mtmd/models/deepseek41v.cpp` |
-| L8 two V100s | runs queued | | expert layers kept on the cards |
+| P8 vision | done | e4657bbf0 | same image answers as stock |
+| L8 two V100s | works; final run queued | | 18.28 t/s with DSpark + 4 expert layers on the cards (stock 15.7-15.9) |
 
 Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, `-ngl 99 -cmoe -nr -fa on -t 36
 -C 0xFFFFFF000FFF --cpu-strict 1 --jinja`, container cpuset 0-95, `--ulimit memlock=-1`.
@@ -46,6 +46,16 @@ Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, 
   kernel move the placed expert pages.
 
 ## Log
+
+- 2026-12-19 morning (5), box clock 06:03. Queue: q9 (OMP_WAIT_POLICY=active: do spinning threads keep the clocks up?)
+  -> q10 (final shapes, 1 and 2 cards) -> q11 (96 prompt threads without the shared-queue code).
+  - P7 quality settled: KL of 2- and 4-token steps vs 1-token steps 0.0019 / 0.0036 (rounding floor 0.0035), PPL ratio
+    0.998-1.003. P8 vision committed after a 4-question comparison with stock.
+  - L6: `GGML_OP_OFFLOAD_MIN_BATCH=3200` (experts on the CPU below 3200 tokens): 50 tokens 10.6 -> 1.4 s, 400 tokens
+    19.5 -> 5.4 s. 17k prompt 149.4 t/s. `-tb 96 -Cb 0xFFFFFFFFFFFFFFFFFFFFFFFF`: 800 tokens 9.2 -> 7.5 s.
+  - `--poll 100`: no effect (OpenMP build ignores it; the clocks did not change), so it says nothing about the governor.
+  - Shared CPU row queues in prefill: no gain at equal threads (92.0 vs 94.8 t/s); kept uncommitted until q11.
+  - All other architectures behave as on master (test-llama-archs, 141 archs).
 
 - 2026-12-19 night (4), box clock 04:36. Queue: q4 (two cards) -> q5b (prompt size) -> q6 (KL of 1/2/4-token steps)
   -> p8b (vision, ours; stock's answers in p8-stock.json) -> q7 (--poll 100, best DSpark settings, two cards).
