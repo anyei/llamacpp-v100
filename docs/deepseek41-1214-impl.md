@@ -450,6 +450,44 @@ Gate so far (eval-callback, `-cmoe -t 64 -nr`, cpuset 0-95, `LLAMA_NUMA_SPLIT=1,
 - `engram_kv-1` / `-14` / logits sums 2122.302246 / -6161.954590 / -36254.292969 = the L5 baseline exactly.
 - Resident: node 1 205.20 GiB, node 0 63.75 GiB (planned 205.32 / 63.63); placement 18.9 s, load 233 s.
 
+### P7 design: DSpark for V4.1 (2026-12-19)
+
+The fork has DSpark for V4 (`--spec-type draft-dspark`, `models/dflash.cpp` with a DSV4 backbone, the Markov and
+confidence heads, the server's RS-type rollback used by GLM/Qwen). V4.1 needs four deltas, all ported from stock
+6ffc54b77:
+
+1. **Rollback planes** (`llama-kv-cache-dsv4.*`). The fork's dsv4 cache refuses a partial `seq_rm`, so the server
+   restores a checkpoint and re-decodes the accepted tokens: one extra ~65 ms step per rejection, more than the draft
+   wins. Stock keeps `n_rs_seq` snapshot planes of each compressor state (kv, score):
+   - state tensors become [n_embd_state, state_size, n_stream*(1 + n_rs_seq)]; plane 0 = current, plane d = the
+     state d tokens before the end of the last ubatch;
+   - plan: `state_restore_*` (plane rs_idx[seq] -> plane 0, identity when nothing is pending) and
+     `state_snapshot_*` (rows of [all planes | ubatch scratch] -> planes 1..n_rs_seq), fixed width;
+   - cache: `rs_idx` (pending rollback, single use) and `rs_max` (largest valid one); `seq_rm(p0 <= pos_max)`
+     accepts a rollback of 1..rs_max, removes the raw cells and sets rs_idx; a ubatch consumes it
+     (`update_rs_for_ubatches`, called by `apply()` / the context ctor exactly where stock does);
+   - `split_equal(..., n_keep_tail = n_rs_seq + 1)`, state write from plane rs_idx, state read / clear reset both.
+   `llm_arch_supports_rs_rollback` gains DEEPSEEK41 only. For V4 n_rs_seq stays 0: no planes, no new inputs, the same
+   graph (gate: the V4 synthetic logits hash).
+2. **Target graph** (`deepseek41.cpp`): restore before the state is read, snapshot after the ubatch's state exists
+   (stock lines 637-676); prune keep_window = n_swa + n_rs_seq; the DSpark feature capture: mean over the 4 HC copies of
+   each target layer's input AFTER Engram, padded back to n_tokens when the prune cut rows, zeros for a fully pruned
+   slice.
+3. **Drafter graph** (`dflash.cpp`, `hyper_connection.single_pass`): no hc_head; n_swa + 1; lagged pre-mix (stage 0
+   takes copy 0, the FFN takes the attention's pre, the next attention the previous FFN's pre, the head the last FFN's);
+   the query has the q_a norm but no per-head norm; plain rope (no YaRN); all block queries share the anchor's mask row;
+   the confidence head takes the un-normed collapsed state.
+4. log1p softplus for the drafter's router when the target is V4.1 (as the target itself, D2).
+
+Expected gain, stated plainly: stock on this box +10-12 % with n-max 1 (10.1-10.8 -> 11.8-11.9 t/s; the 13.1 figure
+also had an expert layer on the GPU).
+
+Gates: (1) V4 and V4.1 synthetic logits hashes unchanged with n_rs_seq = 0; (2) rollback test on the synthetic V4.1:
+decode k tokens, seq_rm d of them, decode others = the same logits as never having decoded them, bit for bit, for every
+d <= n_rs_seq and both block phases; (3) real model: greedy text spec-on = spec-off on the probe and 10 P9 prompts (a
+2-token batch may round differently: if a text differs, the first diverging token's logits margin is checked);
+(4) acceptance at n-max 1 ~0.67 (stock's); (5) decode t/s on the 10 prompts for n-max 1, 2, 3.
+
 ## 10. Sources
 
 `research/165/`: A-port-inventory, B-lapilli-basalt, C-other-engines (Strata's deleted dsv41 engine, leloch expert
