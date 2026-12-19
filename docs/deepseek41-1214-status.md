@@ -20,7 +20,8 @@ need the user, list them here for later review. One commit per step. Bar: max sp
 | L4a Volta small-K GEMV | done | a7e335192 | -1.2 ms/token GPU, exact |
 | P6 chat / tool calls | done | 9c1f39885 | renders = stock byte for byte, live tool calls OK |
 | L6 prefill | in progress | | see log |
-| P7/L7 DSpark | open | | V4.1 delta on the fork's existing V4 DSpark |
+| P7/L7 DSpark | code done, offline gates pass, real-model runs queued | uncommitted | see log |
+| Saved-state fix (found by the P7 gate) | done | f260e64a9 | exact continuation after a state load |
 | P8 vision | open | | |
 | L8 two V100s | open | | |
 
@@ -45,6 +46,21 @@ Best setup on 10.5.6.2 (1 V100): `LLAMA_NUMA_SPLIT=1,0.82 LLAMA_MMAP_RANDOM=1`, 
   kernel move the placed expert pages.
 
 ## Log
+
+- 2026-12-19 night (2): P7 coded (design + independent review in impl doc 9c): rollback planes in the dsv4 cache (V4.1
+  only), restore/snapshot + feature capture in deepseek41.cpp, the V4.1 drafter graph in dflash.cpp. Offline gate
+  `llama.cpp-work/165-tools/rs-rollback` (source in research/165/p7): 153 random rounds, state bytes and logits
+  identical, np 1 and np 2; two deliberate bugs (snapshot one token off, persist before snapshot) are both caught.
+  V4 and qwen4exp synthetic logits hashes = master.
+  - BUG FOUND AND FIXED (f260e64a9): saved state dropped the Engram token history, so the 2-3 tokens after every state
+    load (server prompt cache, checkpoints) were slightly wrong on V4.1.
+  - Correction: stock's DSpark gain on this box was +10-12 % like for like, not +17 % (that run also had an expert
+    layer on the GPU).
+- 2026-12-19 night (1): L6 prefill, 17k prompt: streaming uploads 59.5/60.3 t/s (no gain), streaming + page-locked
+  54.6/54.7 (slower; change dropped). With streaming the GPU is 93-100 % busy: prefill is GPU compute-bound, not
+  copy-bound (an earlier note here said the opposite). Next: profile a prefill batch, try `-ub 4096`.
+  On 10.5.6.2 `~/bench165/q1.sh` runs, in order: l6-nsys (profile), ub4096 (l6-ub4096.log), p7.sh n-max 1, 2, off
+  (q1.log, texts/).
 
 - 2026-12-19: L6 started. Same 17k prompt, `-ub 2048`: stock 66.1/66.9 t/s, ours 59.8-60.8. (The older 98-102 stock
   figure was another prompt.) Cores are idle in prefill (load ~1): at >= 32 tokens the scheduler computes the experts on
