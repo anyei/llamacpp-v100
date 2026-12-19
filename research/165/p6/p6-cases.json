@@ -1,0 +1,17 @@
+[
+ {"name": "plain", "messages": [{"role": "user", "content": "Explain how a B-tree differs from an LSM tree."}]},
+ {"name": "no-think", "enable_thinking": false, "messages": [{"role": "user", "content": "Hi there"}]},
+ {"name": "multi-turn", "messages": [
+   {"role": "system", "content": "You are terse."},
+   {"role": "user", "content": "2+2?"},
+   {"role": "assistant", "content": "4", "reasoning_content": "Simple addition."},
+   {"role": "user", "content": "And 3+3?"}]},
+ {"name": "tools-defined", "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}],
+  "messages": [{"role": "user", "content": "Weather in Paris for 3 days?"}]},
+ {"name": "tool-roundtrip", "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}],
+  "messages": [{"role": "user", "content": "Weather in Paris for 3 days?"},
+   {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"days\": 3}"}}]},
+   {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp_c\": 12, \"sky\": \"rain\"}"},
+   {"role": "user", "content": "Thanks. Should I bring an umbrella?"}]},
+ {"name": "effort-max", "kwargs": {"reasoning_effort": "max"}, "messages": [{"role": "user", "content": "Prove there are infinitely many primes."}]}
+]

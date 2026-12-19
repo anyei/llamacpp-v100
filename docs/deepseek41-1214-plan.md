@@ -382,3 +382,16 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   L4a (GGML_CUDA_SMALLK2, default on): Volta small-K rows-per-block also for rows of two block passes. attn_q_b
   (32768 x 1280) 3.48 -> 2.32 ms/token. Exact (eval-callback sums identical: each row's sum order depends only on
   nwarps and the thread layout). PASS.
+
+- 2026-12-19 #165 P6 GATE (chat): Jinja dict() (stock's toobject) + the DeepSeek DSML handler taught V4.1 (tag
+  names with a leading space, block "calls", tools on a system message, reasoning running straight into a call,
+  bare </think> in thinking mode; as stock common/parsers/deepseek.cpp). Gate tool research/165/p6/chat-render.cpp.
+  - 6 conversations (plain, thinking off, multi-turn with reasoning, tools defined, tool round trip, effort max)
+    render byte-identical to stock's /apply-template (with stock's server default preserve_reasoning=true).
+  - parse: reasoning/content split, tool call after </think>, tool call straight out of the reasoning, thinking off.
+  - test-chat (all formats) and test-jinja pass.
+  - live, real model, /v1/chat/completions --jinja: tool call {"city":"Paris","days":3} with thinking on and off
+    (finish_reason tool_calls), follow-ups use the tool result correctly, plain answer correct, 15.35 t/s.
+  DECISION: the fork's server keeps the template's default (drop earlier reasoning, as DeepSeek's encoder);
+  --preserve-reasoning gives stock's default. reasoning_effort remap of stock skipped: this GGUF's template accepts
+  none/minimal/low/medium/high/xhigh/max. VERDICT: P6 PASS.
