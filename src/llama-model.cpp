@@ -7,6 +7,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-row-reader.h"
+#include "llama-numa-split.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1973,6 +1974,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // #165 L1: split expert tensors are copied into anonymous per-node memory, so their file ranges are never
+    // prefetched (the page cache would otherwise hold a second copy of every expert)
+    std::vector<const ggml_tensor *> numa_tensors;
+    if (llama_numa_split_config().enabled) {
+        for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+            if (buft != llama_numa_split_buft()) {
+                continue;
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                if (const auto * w = ml.get_weight(ggml_get_name(t))) {
+                    ml.mmap_no_prefetch[w->idx].emplace_back(w->offs, ggml_nbytes(w->tensor));
+                    numa_tensors.push_back(t);
+                }
+            }
+        }
+        for (auto & [_, ranges] : ml.mmap_no_prefetch) {
+            std::sort(ranges.begin(), ranges.end());
+        }
+    }
+
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2098,11 +2119,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
+    // #165 L1: free the page cache of the split experts' file ranges (left from earlier runs), so their nodes have
+    // room, then place the untouched pages: each node's rows first-touched by threads pinned to that node
+    if (!numa_tensors.empty()) {
+        for (const ggml_tensor * t : numa_tensors) {
+            const auto * w = ml.get_weight(ggml_get_name(t));
+            llama_numa_split_drop_cache(ml.files.at(w->idx)->file_id(), w->offs, ggml_nbytes(t));
+        }
+        llama_numa_split_place(numa_tensors.data(), numa_tensors.size());
+    }
+
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
+    }
+
+    if (!numa_tensors.empty()) {
+        llama_numa_split_register(numa_tensors.data(), numa_tensors.size());
     }
 
     if (use_mmap_buffer) {

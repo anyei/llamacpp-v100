@@ -342,3 +342,20 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   VERDICT: L5 PASS (G-exact). Costs: prefill ~2-3 % (row reads are serial in set_input: follow-up = overlap or a
   bigger cache). Seen, NOT fixed: with -np 2 -ub 2048 the first round ran at 2-2.7 t/s on BOTH paths (first
   touch of big host compute buffers on a node with ~300 MB free?) - next item.
+
+- 2026-12-19 #165 L1 GATE (experts row-split across the NUMA nodes, impl doc 9c; LLAMA_NUMA_SPLIT=<fast>,<frac>).
+  1 V100, -ngl 99 -cmoe -nr, cpuset 0-95 (L5 baseline: node 1 only, -t 48, experts in node-1 page cache):
+  | run | t/s, 10 P9 prompts | texts |
+  |---|---|---|
+  | L5 baseline (node 1 only) | 9.89-10.20 | reference |
+  | split 0.76, -t 48 unpinned | 13.69-14.35 | same 10 shas |
+  | split 0.76, 36 pinned (node 1 24-47 + node 0 0-11) | 14.35-15.01 | same |
+  | split 0.76, 32 pinned (24 + 8) | 14.66-15.18 | same |
+  | split 0.70, 36 pinned | 12.76-13.45 | same |
+  | **split 0.82, 36 pinned** | **15.11-15.43** | same |
+  | split 0.86, 36 pinned | 14.25-14.83 | same |
+  eval-callback sums (engram_kv-1/-14/logits) = the L5 baseline exactly; resident node 1 205.20 / node 0 63.75 GiB
+  at 0.76; load 233 s (placement 19 s); prefill 17k at -ub 2048: 60.4 t/s (L5 59.8-60.8).
+  DECISION (user's standing go): LLAMA_NUMA_SPLIT=1,0.82 with -t 36 -C 0xFFFFFF000FFF --cpu-strict 1 on this box
+  (+50 % decode). Node 0 delivers less than its standalone 38.7 GB/s under the real load, so the best fraction is
+  above the bandwidth ratio. VERDICT: L1 PASS (G-exact).

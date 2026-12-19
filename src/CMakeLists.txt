@@ -38,6 +38,7 @@ add_library(llama
             llama-memory-recurrent.cpp
             llama-mmap.cpp
             llama-row-reader.cpp
+            llama-numa-split.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp

@@ -1531,6 +1531,65 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
+// #165 L1: expert weights row-split across two NUMA nodes (see ggml_cpu_numa_split_register in ggml-cpu.h).
+// Registered at model load, before any graph runs; read without locks afterwards (a release store publishes each
+// entry, an acquire load reads the count).
+#define GGML_NUMA_SPLIT_MAX 1024
+struct ggml_numa_split_entry {
+    const char * data;
+    size_t       nbytes;
+    int64_t      split_row;
+    int          fast_node;
+};
+static struct ggml_numa_split_entry g_numa_split[GGML_NUMA_SPLIT_MAX];
+static atomic_int g_numa_split_n;
+
+void ggml_cpu_numa_split_register(const void * data, size_t nbytes, int64_t split_row, int fast_node) {
+    const int n = atomic_load_explicit(&g_numa_split_n, memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        if (g_numa_split[i].data == (const char *) data) {
+            g_numa_split[i].nbytes    = nbytes;
+            g_numa_split[i].split_row = split_row;
+            g_numa_split[i].fast_node = fast_node;
+            return;
+        }
+    }
+    GGML_ASSERT(n < GGML_NUMA_SPLIT_MAX);
+    g_numa_split[n] = (struct ggml_numa_split_entry) { (const char *) data, nbytes, split_row, fast_node };
+    atomic_store_explicit(&g_numa_split_n, n + 1, memory_order_release);
+}
+
+void ggml_cpu_numa_split_unregister(const void * base, size_t size) {
+    // a freed buffer's entries: mark dead (data = NULL); the slot is not reused
+    const int n = atomic_load_explicit(&g_numa_split_n, memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        const char * d = g_numa_split[i].data;
+        if (d != NULL && d >= (const char *) base && d < (const char *) base + size) {
+            g_numa_split[i].data = NULL;
+        }
+    }
+}
+
+static const struct ggml_numa_split_entry * ggml_numa_split_find(const void * data) {
+    const int n = atomic_load_explicit(&g_numa_split_n, memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (g_numa_split[i].data == (const char *) data) {
+            return &g_numa_split[i];
+        }
+    }
+    return NULL;
+}
+
+static int ggml_numa_split_cur_node(void) {
+#if defined(__linux__) && defined(SYS_getcpu)
+    unsigned cpu = 0, node = 0;
+    if (syscall(SYS_getcpu, &cpu, &node, NULL) == 0) {
+        return (int) node;
+    }
+#endif
+    return -1;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1580,7 +1639,22 @@ static void ggml_compute_forward_mul_mat_id(
     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
 
+    // #165 L1: two row queues per expert (fast-node rows, other rows), each counter on its own cache line, plus one
+    // byte per thread: "this thread runs on the fast node"
+    char (*numa_queue)[CACHE_LINE_SIZE] = // [n_as][2]
+        incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * 2 * n_as, CACHE_LINE_SIZE);
+    uint8_t * numa_on_fast = // [nth]
+        incr_ptr_aligned(&wdata_cur, (size_t) nth, CACHE_LINE_SIZE);
+
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
+
+    const struct ggml_numa_split_entry * nsplit = ggml_numa_split_find(src0->data);
+    if (nsplit && (nsplit->split_row <= 0 || nsplit->split_row >= ne01 || nb02*n_as > nsplit->nbytes)) {
+        nsplit = NULL; // registered with a geometry that does not fit this tensor: plain path
+    }
+    if (nsplit) {
+        numa_on_fast[ith] = ggml_numa_split_cur_node() == nsplit->fast_node;
+    }
 
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
@@ -1647,9 +1721,64 @@ static void ggml_compute_forward_mul_mat_id(
     for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
         *current_chunk_ctr = nth;
+        if (nsplit) {
+            *(atomic_int *)(numa_queue + 2*cur_a + 0) = 0;
+            *(atomic_int *)(numa_queue + 2*cur_a + 1) = 0;
+        }
     }
 
     ggml_barrier(params->threadpool);
+
+    if (nsplit) {
+        // #165 L1: each expert's rows are two queues, [0, s) on the fast node and [s, nr0) elsewhere. A thread drains
+        // the queue of its own node; a slow-node thread then helps with the fast queue (it reads the fast node at
+        // ~50 GB/s, faster than its own). A fast-node thread never takes slow rows (14 GB/s from there: it would be
+        // the straggler at the op's barrier) - unless no thread of this op runs off the fast node, since then nobody
+        // else would. Every chunk is taken exactly once, and each output row is one vec_dot over all of K, so the
+        // result is the plain path's bit for bit whatever the placement.
+        bool any_slow = false;
+        for (int t = 0; t < nth; ++t) {
+            any_slow = any_slow || !numa_on_fast[t];
+        }
+        const bool on_fast = numa_on_fast[ith];
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+        const int64_t s = nsplit->split_row;
+
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            const int64_t cne1 = matrix_row_counts[cur_a];
+            if (cne1 == 0) {
+                continue;
+            }
+            const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+            const int64_t cr = cne1 == 1 ? 32 : 16; // rows per chunk; each chunk takes every row of src1
+
+            for (int pass = 0; pass < 2; ++pass) {
+                const int q = (pass == 0) == on_fast ? 0 : 1; // pass 0: own queue
+                if (pass == 1 && on_fast && any_slow) {
+                    break;
+                }
+                const int64_t r0 = q == 0 ? 0 : s;
+                const int64_t r1 = q == 0 ? s : ne01;
+                const int64_t nch = (r1 - r0 + cr - 1) / cr;
+                atomic_int * ctr = (atomic_int *)(numa_queue + 2*cur_a + q);
+                for (;;) {
+                    const int64_t c = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
+                    if (c >= nch) {
+                        break;
+                    }
+                    const int64_t ir0_start = r0 + c*cr;
+                    const int64_t ir0_end   = MIN(ir0_start + cr, r1);
+                    ggml_compute_forward_mul_mat_id_one_chunk(
+                        dst, src0, src1, ids, cur_a,
+                        ir0_start, ir0_end, 0, cne1,
+                        src0_cur, matrix_rows, row_size, src1_cont, wdata
+                    );
+                }
+            }
+        }
+        return;
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
@@ -2888,6 +3017,9 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
                         // atomic_current_chunk
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                        // #165 L1 numa queues [n_as][2] + per-thread node flags
+                        cur += CACHE_LINE_SIZE*2*n_as + CACHE_LINE_SIZE;
+                        cur += (size_t) n_threads + CACHE_LINE_SIZE;
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

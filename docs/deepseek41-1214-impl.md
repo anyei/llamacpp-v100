@@ -366,6 +366,90 @@ Findings folded in:
 6. Extra gates: an `engram_rows` tensor dump on both paths (equal), and `-np 2` with two requests at once
    (both texts equal to their single-slot runs).
 
+### -np 2 first-round slowdown: not reproduced
+
+With counters (`~/bench165/np2.sh`), `-np 2` at `-ub 512` and `-ub 2048`: round 1 runs at 7.9/5.5 and 8.8/6.0 t/s,
+rounds 2-3 at 9.0-9.2/6.5. The 2-2.7 t/s round 1 of the L5 gate came right after the tensor-dump runs had churned the
+page cache; it is a cold-page-cache effect, and L1 takes the experts out of the page cache. (Round-1 texts of a
+concurrent pair can differ from later rounds: the two requests land in different ubatch mixes. The old path does
+the same.)
+
+### L1 design: each expert row-split across the two NUMA nodes
+
+Decision (taken on the user's behalf, standing instruction 2026-12-18): implement L1 as below, switch
+`LLAMA_NUMA_SPLIT` (off by default until gated; then the default for deepseek41 when the box has 2 nodes and the
+experts are on the CPU).
+
+Exactness: CPU `mul_mat_id` computes each output row whole in one thread
+(`ggml_compute_forward_mul_mat_id_one_chunk`, one `vec_dot` over all of K), so which thread computes which row
+cannot change any value. G-exact by construction; gated anyway (text shas + logits sums).
+
+Memory (D3 (b)):
+- Expert tensors (`ffn_{gate,up,down}_exps`) that land on the CPU get their own buffer type: a thin wrapper of the
+  CPU buffer type. A non-default buffer type is never mapped from the file. It is allocated anonymously,
+  untouched, with `MADV_NOHUGEPAGE`, because THP is `always` on this host and a 2 MB page would put up to 2 MB of
+  each split on the wrong node.
+- Before the data load, per expert e of each tensor (rows N, row bytes rb; expert slice = N*rb = 6,266,880 B,
+  page-aligned): rows [0, s) are `mbind`-ed to the fast node, rows [s, N) to the slow node (`MPOL_BIND`). The
+  first touch during the load places the pages. At most one boundary page per expert sits on the other node.
+- The load copies through the mapping as today. Afterwards the copied ranges get `POSIX_FADV_DONTNEED`, so the
+  page cache does not keep a second copy. (Filling with O_DIRECT reads is a later load-time optimization; it does
+  not change decode.)
+- s = round(N * f / 32) * 32, f = BW_fast / (BW_fast + BW_slow). Default from a 0.5 s per-node read probe at load
+  (node 1 ~124, node 0 ~39 GB/s here, so f ~0.76). `LLAMA_NUMA_SPLIT_FRAC` overrides it.
+- Memory budget here: node 1 ~205 GiB of experts (of 240), node 0 ~64 GiB (of 210).
+
+Compute (ggml-cpu):
+- A small registry in ggml-cpu (`ggml_backend_cpu_numa_split_register(data, nbytes, n_rows, s, node_fast,
+  node_slow)`, through `ggml_backend_reg_get_proc_address`, like the fork's other CPU extensions) plus a cpu->node
+  table read from /sys.
+- `mul_mat_id` looks up `src0->data`. For a registered tensor, each expert's rows form two queues, [0, s) and
+  [s, N), each with its own atomic chunk counter (32-row chunks in decode). A thread reads its node once per op
+  (`getcpu`), drains its own node's queue, then steals from the other queue. Every chunk is taken exactly once
+  whatever the thread placement or migration, so correctness does not depend on pinning.
+- The work buffer grows by one cache line per expert (two counters instead of one).
+- Unregistered tensors: the code path is unchanged.
+
+Threads: the container cpuset spans both nodes. The thread count and pinning (`-t`, `-C`/`--cpu-strict`) are tuned
+in the gate (node 0 saturates its 38.7 GB/s with ~8 cores).
+
+MoE cache / doorbell: the buffer stays plain-layout and host, so the cache reads it as before. The doorbell's
+extra-buft refusal does not apply (it is the CPU buffer type, not an extra one). Checked again at L3.
+
+Gates: (1) text shas = the L5 build on the probe prompt and the 10 P9 prompts, same flags; (2) logits sums
+identical (eval-callback); (3) `numastat -p` shows the expert pages split ~f/(1-f) and the page cache free of
+expert shards after load; (4) decode t/s on the 10 prompts, against node-1-only (expected ~10.4 -> 12.5-13.5);
+(5) prefill 17k not slower; (6) load time recorded.
+
+### L1 review (independent reviewer, 2026-12-18) and the design as built
+
+Review: the exactness argument holds (one `vec_dot` over all of K per dst element, `_one_chunk` ggml-cpu.c; the src1
+quantization splits on whole blocks; a non-extra buffer type reaches the generic `mul_mat_id`). Fixed from the
+review:
+- Gate baseline = the L5 build with `-nr` (plain `vec_dot`); the default build's repacked GEMV sums in another
+  order.
+- The buffer-type hook runs after every CPU choice (plain, repack, the host->CPU swap), so `-cmoe` cannot bypass
+  it. It also has to accept a host buffer type with no device: the CPU buffer type reports none.
+- Own anonymous `mmap` buffer (`ggml/src/ggml-cpu/numa-split-buft.cpp`, `CPU_NUMA`), 4 KiB pages, not
+  `ggml_aligned_malloc`.
+- No page-cache doubling: the experts' file ranges are never prefetched (`mmap_no_prefetch`). Before placement
+  their page cache is dropped (`POSIX_FADV_DONTNEED`). The load reads them with 8 parallel `pread`s straight into
+  the placed memory and drops each tensor's page cache right after; the mapping is never touched for them. (The
+  first try copied through the mapping after a drop that also set `MADV_RANDOM`: 4 KiB faults with no readahead,
+  >9 min. Fixed.)
+- Stealing one way only: slow-node threads help with the fast queue. Fast-node threads never take slow rows, unless
+  no thread of the op runs off the fast node; per-thread flags in the work buffer decide that, read after the op's
+  barrier. Each queue counter sits on its own cache line and starts at 0.
+- `mbind` needs CAP_SYS_NICE in docker (measured: EPERM). Placement is by first touch instead: 16 pinned threads
+  per node write one byte per page; `numa_balancing` is 0 on this host. The result is read from
+  `/proc/self/numa_maps` and logged.
+- The split fraction comes from the gate's sweep, not a load-time probe. Config:
+  `LLAMA_NUMA_SPLIT=<fast_node>,<frac>`; off by default.
+
+Gate so far (eval-callback, `-cmoe -t 64 -nr`, cpuset 0-95, `LLAMA_NUMA_SPLIT=1,0.76`):
+- `engram_kv-1` / `-14` / logits sums 2122.302246 / -6161.954590 / -36254.292969 = the L5 baseline exactly.
+- Resident: node 1 205.20 GiB, node 0 63.75 GiB (planned 205.32 / 63.63); placement 18.9 s, load 233 s.
+
 ## 10. Sources
 
 `research/165/`: A-port-inventory, B-lapilli-basalt, C-other-engines (Strata's deleted dsv41 engine, leloch expert

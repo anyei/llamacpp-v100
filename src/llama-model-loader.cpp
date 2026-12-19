@@ -6,6 +6,7 @@
 #include "ggml-ssd-stream.h"
 #include "gguf.h"
 #include "llama-expert-placement.h"
+#include "llama-numa-split.h"
 #include "llama-hparams.h"
 #include "llama.h"
 
@@ -1228,6 +1229,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
+        // #165 L1: a MoE expert weight that ends up on the CPU (plain or repacked) goes to the per-node split buffer
+        // instead (plain layout: the CPU backend's mul_mat_id computes it row-split across the NUMA nodes)
+        if (llama_numa_split_config().enabled && llama_numa_split_buft() != nullptr && llama_numa_split_wants(tn.str().c_str(), t_meta)) {
+            // the CPU buffer type may report no device (see the workaround in load_tensors); a GPU's pinned host type
+            // has its GPU as device and is left alone
+            auto * dev = ggml_backend_buft_get_device(buft);
+            if (ggml_backend_buft_is_host(buft) && (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                buft = llama_numa_split_buft();
+            }
+        }
+
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
                 first_tensor_moved_name = t_meta->name;
@@ -1653,6 +1665,10 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+            } else if (cur->buffer && ggml_backend_buffer_get_type(cur->buffer) == llama_numa_split_buft() &&
+                       llama_numa_split_read(files.at(weight->idx)->file_id(), weight->offs, cur->data, n_size)) {
+                // #165 L1: the split experts are read straight into their placed anonymous memory (parallel preads,
+                // page cache dropped after each tensor); the mapping is never touched for them
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }

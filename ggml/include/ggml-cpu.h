@@ -37,6 +37,16 @@ extern "C" {
     GGML_BACKEND_API void    ggml_numa_init(enum ggml_numa_strategy numa); // call once for better performance on NUMA systems
     GGML_BACKEND_API bool    ggml_is_numa(void); // true if init detected that system has >1 NUMA node
 
+    // #165 L1: an expert weight [K, n_rows, n_expert] whose rows [0, split_row) of every expert live on fast_node and
+    // the rest on another node. mul_mat_id then lets each thread compute the rows on its own node first. Values do not
+    // change (every output row is still one vec_dot over all of K). Register after the data is in place; data must
+    // stay valid while graphs run. Also reachable as "ggml_backend_cpu_numa_split_register" (proc address).
+    GGML_BACKEND_API void    ggml_cpu_numa_split_register(const void * data, size_t nbytes, int64_t split_row, int fast_node);
+    // the buffer type such weights are allocated in: anonymous, 4 KiB pages, untouched until the caller places them
+    // ("ggml_backend_cpu_numa_split_buffer_type" as a proc address)
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_numa_split_buffer_type(void);
+    GGML_BACKEND_API void    ggml_cpu_numa_split_unregister(const void * base, size_t size); // every entry inside [base, base+size)
+
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);
 
