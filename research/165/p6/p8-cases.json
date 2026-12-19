@@ -1,0 +1,5 @@
+[
+ {"name": "img-after", "enable_thinking": false, "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "media_marker", "text": "<__media__>"}]}]},
+ {"name": "img-between", "enable_thinking": false, "messages": [{"role": "user", "content": [{"type": "text", "text": "First"}, {"type": "media_marker", "text": "<__media__>"}, {"type": "text", "text": "Second"}]}]},
+ {"name": "two-text", "enable_thinking": false, "messages": [{"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]}]}
+]

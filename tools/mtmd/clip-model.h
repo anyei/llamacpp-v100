@@ -147,6 +147,7 @@ struct clip_hparams {
     // custom value provided by user, can be undefined if not set
     int32_t custom_image_min_tokens = -1;
     int32_t custom_image_max_tokens = -1;
+    int32_t dsv41_max_n_token = 1024; // deepseek41v: cap on the whole token block (newlines and start/end included)
 
     void set_limit_image_tokens(int n_tokens_min, int n_tokens_max) {
         const int patch_area = patch_size * patch_size * n_merge * n_merge;
@@ -419,6 +420,8 @@ struct clip_model {
     ggml_tensor * mm_merger_fc2_b = nullptr;
 
     ggml_tensor * image_newline = nullptr;
+    ggml_tensor * token_embd_img_start = nullptr; // deepseek41v
+    ggml_tensor * token_embd_img_end   = nullptr; // deepseek41v
     ggml_tensor * view_seperator = nullptr;
 
 

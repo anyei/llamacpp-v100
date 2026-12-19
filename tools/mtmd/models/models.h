@@ -141,6 +141,12 @@ struct clip_graph_deepseekocr2 : clip_graph_deepseekocr {
     ggml_cgraph * build() override; // reuses build_sam() from base
 };
 
+// DeepSeek-V4.1-Flash (#165 P8)
+struct clip_graph_deepseek41v : clip_graph {
+    clip_graph_deepseek41v(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+};
+
 struct clip_graph_conformer : clip_graph {
     clip_graph_conformer(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
     ggml_cgraph * build() override;

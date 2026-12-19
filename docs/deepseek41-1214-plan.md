@@ -409,3 +409,20 @@ mmap from NVMe makes the first runs slow (page-in) -> one warm-up run is discard
   | n-max 2 | 15.29 (+1 %) | 0.563 | 2 of 10 |
   The differing texts come from 2-3 token batches rounding differently (tie check queued). VRAM 19.2 GB with the
   drafter. Confidence thresholds (--spec-draft-conf-min) queued.
+
+- 2026-12-19 #165 P7 QUALITY GATE. KL of multi-token steps against 1-token steps, real text, teacher-forced
+  (2 chunks of 1024, prune off): ub 1 again 0.000000; ub 2 0.0019 (top-1 98.7 %); ub 4 0.0036 (98.6 %); PPL ratio
+  0.998-1.003. At or below the model's own rounding floor (0.0035, stock ub 256 vs 512), so the DSpark texts that
+  differ from draft-off are rounding. PASS.
+  DSpark settings, 10 P9 prompts (off 14.94-15.12 t/s): n-max 1 15.75; n-max 1 conf 0.5 16.22; n-max 1 conf 0.7 15.79;
+  n-max 2 15.29; n-max 3 conf 0.7 16.70 (+11 %).
+- 2026-12-19 #165 P8 GATE (vision, tools/mtmd/models/deepseek41v.cpp; stock image as reference). 2 images x 2 questions,
+  greedy, thinking off (research/165/p8): prompt tokens equal (525/533/217/225); both engines read the images
+  correctly ("MEN WALK ON MOON", NYT July 21 1969, "LLaMA C++" white/orange); same tokens for 83/87, 56, 28 and 0
+  tokens, then other wording (the last starts with "##" instead of "**"); logprobs of the shared tokens differ by
+  0.024-0.029 on average, 0.35 at most. Text blocks and images are joined with blank lines as the template wants.
+  PASS.
+- 2026-12-19 #165 L6 (prefill). 17k prompt, 1 V100: -ub 2048 60, 4096 91, 8192 119 t/s (stock 66.9 at 2048).
+  Uploads run at the PCIe x8 limit (6.6 GB/s) 75 % of the time. Time to the first token, experts on the GPU (upload) vs
+  on the CPU (GGML_OP_OFFLOAD_MIN_BATCH): 50 tokens 10.6 -> 1.4 s, 200 19.0 -> 3.5, 400 19.5 -> 5.4, 800 25.5 -> 9.2,
+  1600 29.4 -> 17.1, 3200 33.7 = 33.8. DECISION: cutoff 3200 tokens on this box.
