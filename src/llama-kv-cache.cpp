@@ -935,8 +935,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
 
+        const bool any_rope = std::any_of(layers.begin(), layers.end(),
+                [this](const kv_layer & layer) { return layer_has_rope(layer.il); });
+
         // apply K-shift if needed
-        if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+        if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE && any_rope) {
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();
@@ -1302,6 +1305,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+}
+
+bool llama_kv_cache::layer_has_rope(int32_t il) const {
+    // Muse Glimmer (#167): the full-attention layers have no positions, so their keys do not move with a shift
+    return model.arch != LLM_ARCH_MUSE_GLIMMER || hparams.is_swa(il);
 }
 
 bool llama_kv_cache::get_can_shift() const {
@@ -2205,6 +2213,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
+
+        if (!layer_has_rope(il)) {
+            continue;
+        }
 
         const int64_t n_head_kv    = hparams.n_head_kv(il);
         const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
