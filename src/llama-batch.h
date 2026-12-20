@@ -61,6 +61,8 @@ struct llama_ubatch {
         std::vector<int32_t>        seq_idx;
         std::vector<int8_t>         output;
 
+        std::vector<int32_t>        batch_idxs; // the batch index of each token (empty for reserve ubatches)
+
         std::vector<llama_seq_id> seq_id_data;
     };
 

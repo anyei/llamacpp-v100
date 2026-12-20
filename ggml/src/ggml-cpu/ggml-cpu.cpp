@@ -682,6 +682,15 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;
     }
+    if (strcmp(name, "ggml_backend_cpu_numa_split_register") == 0) {
+        return (void *)ggml_cpu_numa_split_register;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_split_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_numa_split_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cpu_numa_split_unregister") == 0) {
+        return (void *)ggml_cpu_numa_split_unregister;
+    }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
     }

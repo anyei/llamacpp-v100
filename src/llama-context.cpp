@@ -990,6 +990,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
+            // #165 L8: the HC pre op has no weights. where V4.1's lagged pre-mix crosses a layer split between two GPUs, the
+            // scheduler runs it on the GPU that holds its inputs - that is placement, not missing support
+            if (probe.op == LLM_FUSED_OP_DSV4_HC_PRE && device_fused && device_layer &&
+                    ggml_backend_dev_backend_reg(device_fused) == ggml_backend_dev_backend_reg(device_layer) &&
+                    ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
@@ -1979,7 +1988,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto t_compute_0 = ggml_time_us();
 
-    const auto status = graph_compute_on(sched_cur, res->get_gf(), ubatch.n_tokens > 1);
+    // with rollback snapshots (n_rs_seq > 0: a drafting target) a ubatch of up to 1 + n_rs_seq tokens per sequence is a
+    // verify step, i.e. decode: it gets the decode threads, not the prompt ones (#165: 7.4 vs 16.8 t/s with -t 36 -tb 96)
+    const uint32_t n_tokens_decode = cparams.n_rs_seq > 0 ? (1 + cparams.n_rs_seq)*std::max(1u, ubatch.n_seqs_unq) : 1;
+    const auto status = graph_compute_on(sched_cur, res->get_gf(), ubatch.n_tokens > n_tokens_decode);
     if (status != GGML_STATUS_SUCCESS && db_job) {
         // whatever was launched finishes first, then the job's missing rings are abandoned
         synchronize();
@@ -2356,6 +2368,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
     output_swaps.clear();
+    layer_inp_batch_idxs.clear();
 
     sched_reserve();
 
@@ -2566,6 +2579,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        if (!cparams.embeddings_layer_inp.empty() && std::find(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), true) != cparams.embeddings_layer_inp.end()) {
+            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+            GGML_ASSERT(layer_inp_batch_idxs.size() == (size_t) n_tokens_prev);
+            layer_inp_batch_idxs.insert(layer_inp_batch_idxs.end(), ubatch.data->batch_idxs.begin(), ubatch.data->batch_idxs.end());
+        }
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -2843,6 +2861,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(nfloats % n_tokens == 0);
 
         const size_t row_floats = nfloats / n_tokens;
+        GGML_ASSERT(row_floats == model.hparams.n_embd);
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
@@ -2878,16 +2897,6 @@ void llama_context::output_reorder() {
             }
         }
 
-        if (embd_layer_inp.size() > 0) {
-            for (int lid = 0; lid < (int) embd_layer_inp.size(); ++lid) {
-                if (embd_layer_inp[lid].size > 0) {
-                    for (uint64_t k = 0; k < n_embd; ++k) {
-                        std::swap(embd_layer_inp[lid].data[i0*n_embd + k], embd_layer_inp[lid].data[i1*n_embd + k]);
-                    }
-                }
-            }
-        }
-
         if (!sampling.samplers.empty()) {
             assert(sampling.logits.size > 0);
             assert(sampling.probs.size > 0);
@@ -2917,6 +2926,23 @@ void llama_context::output_reorder() {
     }
 
     output_swaps.clear();
+
+    // the layer inputs hold a row for every token of the batch, not for every output, so they have their own order: row
+    // i came from batch token layer_inp_batch_idxs[i] (#165 P7; the output swaps above were wrong for them whenever the
+    // ubatches interleaved sequences)
+    for (size_t i = 0; i < layer_inp_batch_idxs.size(); ++i) {
+        while (layer_inp_batch_idxs[i] != (int32_t) i) {
+            const int32_t j = layer_inp_batch_idxs[i];
+            GGML_ASSERT(j >= 0 && (size_t) j < layer_inp_batch_idxs.size());
+            for (auto & layer : embd_layer_inp) {
+                if (layer.has_data()) {
+                    std::swap_ranges(layer.data + i*n_embd, layer.data + (i + 1)*n_embd, layer.data + j*n_embd);
+                }
+            }
+            std::swap(layer_inp_batch_idxs[i], layer_inp_batch_idxs[j]);
+        }
+    }
+    layer_inp_batch_idxs.clear();
 }
 
 //
@@ -2930,6 +2956,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
+        model.arch == LLM_ARCH_DEEPSEEK41 || // #165
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
         model.arch == LLM_ARCH_GLM5_NEXT || // #164: 45 layers x (KDA | DSA + k-pool) + mHC + the MoE-cache split
@@ -4192,6 +4219,12 @@ llama_context * llama_init_from_model(
                 return nullptr;
             }
         }
+    }
+
+    // #165: the dsv41 cache stores one KV row type (upstream llama-context.cpp:4888)
+    if (model->arch == LLM_ARCH_DEEPSEEK41 && params.type_k != params.type_v) {
+        LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+        return nullptr;
     }
 
     if (ggml_is_quantized(params.type_v) && params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {

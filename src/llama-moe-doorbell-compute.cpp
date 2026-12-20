@@ -67,15 +67,24 @@ void llama_moe_db_work::quantize(const llama_moe_db_layer & L, const float * x, 
     }
 }
 
-void llama_moe_db_work::gate_up(const llama_moe_db_layer & L, int ith, int nth) {
+void llama_moe_db_work::gate_up(const llama_moe_db_layer & L, int ith, int nth, int nf) {
     const auto * tr_gate = ggml_get_type_traits_cpu(L.gate->type);
     const auto * tr_up   = ggml_get_type_traits_cpu(L.up->type);
     const bool same = tr_gate->vec_dot_type == tr_up->vec_dot_type;
-    // flattened (miss, row) space, contiguous chunks
-    const int64_t n_items = (int64_t) misses.size() * n_ff;
-    const int64_t i0 = n_items * ith / nth, i1 = n_items * (ith + 1) / nth;
+    // flattened (miss, row) space, contiguous chunks; with a NUMA split each node's threads share its own rows
+    int32_t r_lo = 0, r_n = n_ff;
+    int gi = ith, gn = nth;
+    if (L.split_gu > 0 && L.split_gu < n_ff && nf > 0 && nf < nth) {
+        const bool fast = ith < nf;
+        r_lo = fast ? 0 : L.split_gu;
+        r_n  = fast ? L.split_gu : n_ff - L.split_gu;
+        gi   = fast ? ith : ith - nf;
+        gn   = fast ? nf : nth - nf;
+    }
+    const int64_t n_items = (int64_t) misses.size() * r_n;
+    const int64_t i0 = n_items * gi / gn, i1 = n_items * (gi + 1) / gn;
     for (int64_t i = i0; i < i1; ++i) {
-        const int32_t m = (int32_t) (i / n_ff), r = (int32_t) (i % n_ff);
+        const int32_t m = (int32_t) (i / r_n), r = r_lo + (int32_t) (i % r_n);
         const llama_moe_db_miss & ms = misses[m];
         const char * wg = (const char *) L.gate->data + ms.e*L.gate->nb[2] + r*L.gate->nb[1];
         const char * wu = (const char *) L.up->data   + ms.e*L.up->nb[2]   + r*L.up->nb[1];
@@ -113,9 +122,18 @@ void llama_moe_db_work::act(const llama_moe_db_layer & L, int ith, int nth) {
     }
 }
 
-void llama_moe_db_work::down(const llama_moe_db_layer & L, int32_t T, float * out, int ith, int nth) {
+void llama_moe_db_work::down(const llama_moe_db_layer & L, int32_t T, float * out, int ith, int nth, int nf) {
     const auto * tr_down = ggml_get_type_traits_cpu(L.down->type);
-    const int32_t r0 = (int32_t) ((int64_t) n_embd * ith / nth), r1 = (int32_t) ((int64_t) n_embd * (ith + 1) / nth);
+    int32_t lo = 0, n = n_embd;
+    int gi = ith, gn = nth;
+    if (L.split_down > 0 && L.split_down < n_embd && nf > 0 && nf < nth) {
+        const bool fast = ith < nf;
+        lo = fast ? 0 : L.split_down;
+        n  = fast ? L.split_down : n_embd - L.split_down;
+        gi = fast ? ith : ith - nf;
+        gn = fast ? nf : nth - nf;
+    }
+    const int32_t r0 = lo + (int32_t) ((int64_t) n * gi / gn), r1 = lo + (int32_t) ((int64_t) n * (gi + 1) / gn);
     float acc[LLAMA_MOE_DB_MAX_TOKENS];
     for (int32_t r = r0; r < r1; ++r) {
         std::fill(acc, acc + T, 0.0f);

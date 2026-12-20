@@ -344,6 +344,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_b   = nullptr; // b3
     struct ggml_tensor * ffn_act    = nullptr;
     struct ggml_tensor * ffn_exp_probs_b = nullptr;
+    struct ggml_tensor * ffn_exp_probs_b_vl = nullptr; // deepseek41 vision (bias for image tokens)
     struct ggml_tensor * ffn_gate_tid2eid = nullptr;
 
     struct ggml_tensor * dflash_attn_conv_base = nullptr;
@@ -539,6 +540,10 @@ struct llama_layer {
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
 
+    // deepseek41 Engram
+    struct ggml_tensor * engram_kv   = nullptr;
+    struct ggml_tensor * engram_gate = nullptr; // q_weight*k_weight folded
+
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
     struct ggml_tensor * index_k_proj = nullptr;
@@ -596,6 +601,8 @@ void llama_rpc_push_split_states(const struct llama_model * model, ggml_backend_
 bool llama_kv_worker_host_enabled();
 bool llama_rpc_dev_is_worker_cpu(ggml_backend_dev_t dev);
 ggml_backend_dev_t llama_rpc_kv_annex_for(ggml_backend_dev_t layer_dev);
+
+struct llama_row_reader;
 
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
@@ -754,6 +761,13 @@ struct llama_model {
     // nominated by the model, not guessed from size: a big host-resident tensor read in full,
     // such as token_embd on a CPU-only run, wants the readahead this takes away.
     virtual std::vector<const struct ggml_tensor *> gather_tables() const { return {}; }
+
+    // #165 L5: true if the model reads its gather tables with O_DIRECT (llama_row_reader) rather than through the
+    // mapping. the tables are then always nominated (never streamed in at load) and never page-locked.
+    virtual bool gather_direct() const { return false; }
+
+    // the O_DIRECT reader of a gather table, or nullptr if it is read through the mapping (or not a gather table)
+    struct llama_row_reader * row_reader(const struct ggml_tensor * t) const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;

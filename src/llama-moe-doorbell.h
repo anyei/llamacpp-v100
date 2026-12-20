@@ -89,6 +89,8 @@ private:
 
     llama_moe_doorbell_params params;
     int32_t n_embd_ = 0, n_ff_ = 0, n_used_ = 0;
+    bool    numa_ = false; // #165 L1: some layer's experts are NUMA row-split
+    int     nf_   = 0;     // executor threads on the fast node (0 = no split)
     int32_t off_x = 0, off_ids = 0, off_w = 0, off_partial = 0;
     size_t  slot_size = 0;
 

@@ -2459,6 +2459,14 @@ struct ggml_tensor * ggml_softplus(
     return ggml_unary(ctx, a, GGML_UNARY_OP_SOFTPLUS);
 }
 
+struct ggml_tensor * ggml_softplus_log1p(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    struct ggml_tensor * result = ggml_unary(ctx, a, GGML_UNARY_OP_SOFTPLUS);
+    ggml_set_op_params_i32(result, 1, 1);
+    return result;
+}
+
 struct ggml_tensor * ggml_softplus_inplace(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {

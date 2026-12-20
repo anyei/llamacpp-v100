@@ -53,6 +53,22 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,               hparams.dsv4_hc_mult);
         ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
         ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
+        ml.get_key(LLM_KV_HYPER_CONNECTION_SINGLE_PASS,         hparams.dsv4_hc_single_pass, false);
+
+        if (hparams.dsv4_hc_single_pass) {
+            // DeepSeek-V4.1 DSpark (#165 P7, as stock): the block's queries see the main-KV ring plus the block through
+            // the mask row of the first query, so that row's window must reach sliding_window positions before it
+            if (hparams.n_swa == 0) {
+                throw std::runtime_error("DeepSeek-V4.1 DSpark draft needs attention.sliding_window");
+            }
+            hparams.n_swa += 1;
+
+            bool sample_from_anchor = true;
+            ml.get_key(LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR, sample_from_anchor, false);
+            if (!sample_from_anchor) {
+                throw std::runtime_error("DSpark draft with sample_from_anchor = false is not supported");
+            }
+        }
 
         ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
         ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,        hparams.n_expert_shared);
@@ -143,9 +159,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
         GGML_ASSERT(n_embd_head_k == n_embd_head_v);
 
-        hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN, "weight"),    {hc_dim, hc_mult}, 0);
-        hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE, "weight"),  {hc_mult}, 0);
-        hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
+        // single-pass mHC (V4.1) collapses with the last FFN's pre-mix and has no hc_head
+        if (!hparams.dsv4_hc_single_pass) {
+            hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN, "weight"),    {hc_dim, hc_mult}, 0);
+            hc_head_base  = create_tensor(tn(LLM_TENSOR_HC_HEAD_BASE, "weight"),  {hc_mult}, 0);
+            hc_head_scale = create_tensor(tn(LLM_TENSOR_HC_HEAD_SCALE, "weight"), {1}, 0);
+        }
 
         for (int i = 0; i < n_layer; ++i) {
             auto & layer = layers[i];
@@ -555,6 +574,157 @@ void llama_model_dflash::graph<false>::build_dsv4(const llama_model & model, ggm
     }
 }
 
+template <>
+ggml_tensor * llama_model_dflash::graph<false>::build_rope_tail41(ggml_tensor * t, ggml_tensor * pos, bool inverse) const {
+    const int64_t n_nope = t->ne[0] - n_rot;
+
+    ggml_tensor * nope = ggml_view_3d(ctx0, t, n_nope, t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
+    ggml_tensor * pe   = ggml_view_3d(ctx0, t, n_rot,  t->ne[1], t->ne[2], t->nb[1], t->nb[2], ggml_row_size(t->type, n_nope));
+    pe = inverse ?
+        ggml_rope_ext_back(ctx0, pe, pos, nullptr, n_rot, rope_type, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f) :
+        ggml_rope_ext     (ctx0, pe, pos, nullptr, n_rot, rope_type, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    return ggml_concat(ctx0, nope, pe, 0);
+}
+
+// stock 6ffc54b77 llama_model_dflash::graph_dsv41, token batch: [anchor, noise...] through the stages
+template <>
+void llama_model_dflash::graph<false>::build_dsv41(const llama_model & model, ggml_tensor * inp_pos,
+        llm_graph_input_attn_kv_iswa * inp_attn, ggml_tensor * inp_tokens, ggml_tensor * tok_embd) {
+    const int64_t n_embd_head   = n_embd_head_k;
+    const int64_t n_groups      = hparams.dsv4_o_group_count;
+    const int64_t o_lora_rank   = hparams.dsv4_o_lora_rank;
+    const int64_t o_group_dim   = n_head/n_groups*n_embd_head;
+    const int64_t hc            = hparams.dsv4_hc_mult;
+    const float   kq_scale      = 1.0f/sqrtf(float(n_embd_head));
+
+    GGML_ASSERT(n_embd_head == n_embd_head_v);
+    GGML_ASSERT(n_head % n_groups == 0);
+
+    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    cb(inpL, "inp_noise_embd", -1);
+
+    inpL = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+    cb(inpL, "hc_init", -1);
+
+    // the whole block shares the mask row of its first query (the anchor)
+    inp_attn->swa_block_uniform = true;
+
+    // single-pass mHC: the pre-mix that collapses the stream lags one sublayer
+    ggml_tensor * pre_prev = nullptr;
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+
+        ggml_tensor * residual = inpL;
+        const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
+
+        // the first stage collapses with the identity pre-mix: copy 0
+        ggml_tensor * cur = pre_prev ? build_hc_weighted_sum(inpL, pre_prev, il)
+                                     : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
+        cb(cur, "hc_attn_pre", il);
+
+        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+
+        ggml_tensor * qr = build_norm(build_lora_mm(layer.wq_a, cur), layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        cb(qr, "qr_norm", il);
+
+        ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, n_tokens);
+        q = build_rope_tail41(q, inp_pos, false);
+        cb(q, "q", il);
+
+        ggml_tensor * kv = build_norm(build_lora_mm(layer.wkv, cur), layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
+        kv = build_rope_tail41(ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens), inp_pos, false);
+        cb(kv, "kv", il);
+
+        ggml_tensor * out = build_attn(inp_attn, nullptr, nullptr, nullptr, q, kv, kv, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+        cb(out, "attn_raw", il);
+
+        out = build_rope_tail41(ggml_reshape_3d(ctx0, out, n_embd_head, n_head, n_tokens), inp_pos, true);
+        cb(out, "attn_derope", il);
+
+        // grouped output projection (wo_a is stored [o_group_dim, o_lora_rank*n_groups])
+        out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_tokens), 0, 2, 1, 3);
+        ggml_tensor * wo_a = ggml_reshape_3d(ctx0, layer.wo_a, o_group_dim, o_lora_rank, n_groups);
+        ggml_tensor * oa   = ggml_mul_mat(ctx0, wo_a, out);
+        oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, n_tokens);
+
+        cur = build_lora_mm(layer.wo_b, oa);
+        cb(cur, "attn_out", il);
+
+        inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
+        cb(inpL, "hc_attn_post", il);
+
+        residual = inpL;
+        const hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
+        pre_prev = ffn_mix.pre;
+
+        cur = build_hc_weighted_sum(inpL, attn_mix.pre, il);
+        cb(cur, "hc_ffn_pre", il);
+
+        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        cb(cur, "ffn_norm", il);
+
+        ggml_tensor * moe_out = build_moe_ffn(cur,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                layer.ffn_exp_probs_b,
+                n_expert, hparams.n_expert_used,
+                LLM_FFN_SILU, hparams.expert_weights_norm,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il,
+                nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr);
+        cb(moe_out, "ffn_moe_out", il);
+
+        ggml_tensor * ffn_shexp = build_ffn(cur,
+                layer.ffn_up_shexp,   nullptr, nullptr,
+                layer.ffn_gate_shexp, nullptr, nullptr,
+                layer.ffn_down_shexp, nullptr, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
+        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        cb(cur, "ffn_out", il);
+
+        inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
+        cb(inpL, "l_out", il);
+    }
+
+    // no hc_head: collapse with the last FFN's pre-mix. the confidence head takes this un-normed state
+    ggml_tensor * cur = build_hc_weighted_sum(inpL, pre_prev, -1);
+    cb(cur, "hc_out", -1);
+    res->t_embd = cur;
+
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(cur, "result_norm", -1);
+
+    // lm_head from the target (shared via ctx_other), a draft-device mirror first - as build_dsv4
+    auto * output = model.output;
+    if (output == nullptr && cparams.other_output_mirror != nullptr) {
+        output = cparams.other_output_mirror;
+    }
+    if (output == nullptr) {
+        GGML_ASSERT(cparams.ctx_other != nullptr);
+        const auto * model_other = llama_get_model(cparams.ctx_other);
+        GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
+        output = model_other->output;
+    }
+
+    cur = build_lora_mm(output, cur);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+
+    ggml_build_forward_expand(gf, cur);
+
+    if (model.dspark_markov_w1) {
+        build_dspark_markov_head(*this, model, inp_tokens);
+    }
+}
+
 // DFlash decoder, dual-mode by batch type:
 //   * embd batch  -> fused target features: project + inject K/V into the cache.
 //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
@@ -621,6 +791,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
                 const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
 
+                if (hparams.dsv4_hc_single_pass) {
+                    kv = build_rope_tail41(kv, inp_pos, false);
+                } else {
                 ggml_tensor * kv_nope = ggml_view_3d(ctx0, kv, n_embd_head_nope, 1, n_tokens,
                         kv->nb[1], kv->nb[2], 0);
                 ggml_tensor * kv_pe = ggml_view_3d(ctx0, kv, n_embd_head_rope, 1, n_tokens,
@@ -631,6 +804,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                         ext_factor, attn_factor, beta_fast, beta_slow
                         );
                 kv = ggml_concat(ctx0, kv_nope, kv_pe, 0);
+                }
                 cb(kv, "kv_injected", il);
 
                 Kcur = kv;
@@ -707,6 +881,12 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     ggml_tensor * inp_tokens = inp->tokens;
 
     res->add_input(std::move(inp));
+
+    if (hparams.dsv4_hc_single_pass) {
+        GGML_ASSERT(use_iswa);
+        build_dsv41(model, inp_pos, inp_attn_iswa, inp_tokens, tok_embd);
+        return;
+    }
 
     if (hparams.dflash_dsv4_backbone) {
         build_dsv4(model, inp_pos, inp_attn, inp_attn_iswa, use_iswa, inp_tokens, tok_embd);

@@ -1119,6 +1119,20 @@ struct llama_model_deepseek32 : public llama_model_base {
 struct llm_graph_context_dsv4_mla : public llm_graph_context {
     llm_graph_context_dsv4_mla(const llm_graph_params & params) : llm_graph_context(params) {}
 
+    struct hc_mixes {
+        ggml_tensor * pre;
+        ggml_tensor * post;
+        ggml_tensor * comb;
+    };
+
+    // the pre / post / comb mixes of one sublayer (upstream build_hc_mixes)
+    hc_mixes build_hc_mixes(
+            ggml_tensor * x,
+            ggml_tensor * hc_fn,
+            ggml_tensor * hc_scale,
+            ggml_tensor * hc_base,
+            int il) const; // deepseek41 and its DSpark draft
+
     ggml_tensor * build_hc_weighted_sum(
             ggml_tensor * x,
             ggml_tensor * weights,
@@ -1286,6 +1300,92 @@ struct llama_model_deepseek4 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// DeepSeek-V4.1-Flash (TASKS #165): ported from upstream 80ca635e1 with its own loader, helpers and KV cache copy;
+// the fork's deepseek4 stays untouched
+struct llama_model_deepseek41 : public llama_model_base {
+    llama_model_deepseek41(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    // the Engram table (~768M rows) stays host-resident and is read by a few row gathers per token
+    std::vector<const struct ggml_tensor *> gather_tables() const override {
+        if (per_layer_tok_embd == nullptr) {
+            return {};
+        }
+        return { per_layer_tok_embd };
+    }
+
+    // #165 L5: the Engram table is read with O_DIRECT into a private row cache (LLAMA_ENGRAM_DIRECT=0: page cache)
+    bool gather_direct() const override;
+
+    // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host
+    // (ggml has no int64 mul/xor/mod)
+    int engram_index(int il) const;
+    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
+
+    // token id -> compressed Engram id (engram.token_map)
+    std::vector<int32_t> engram_token_map;
+
+    // the graph: upstream 80ca635e1 deepseek41 on the fork's shared V4 helpers (hyper-connections, raw attention);
+    // prompt prune (efa8709c5) is not ported yet (#165 P5)
+    struct graph : public llm_graph_context_dsv4_mla {
+        graph(const llama_model_deepseek41 & model, const llm_graph_params & params);
+
+        ggml_tensor * build_engram(
+                const llama_model_deepseek41 & model,
+                ggml_tensor * x,
+                ggml_tensor * rows,
+                int il) const;
+
+        ggml_tensor * build_top_k_mask(
+                ggml_tensor * kq_mask,
+                ggml_tensor * top_k,
+                const char * name,
+                int il) const;
+
+        // rope (or its inverse) on the last dims of each row, the first n_nope dims untouched
+        // (upstream: ggml_rope_ext + ggml_rope_set_offset; the fork has no rope offset: view + rope + concat)
+        ggml_tensor * build_rope_tail(
+                ggml_tensor * t,
+                ggml_tensor * pos,
+                int64_t n_nope,
+                bool inverse,
+                int il) const;
+
+        ggml_tensor * build_attention41(
+                const llama_model_deepseek41 & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                ggml_tensor * cand_pin,
+                int il);
+
+        // per-layer rope parameters (compressed layers use the compress rope base and YaRN)
+        int32_t n_ctx_orig_l  = 0;
+        float   freq_base_l   = 0.0f;
+        float   freq_scale_l  = 0.0f;
+        float   ext_factor_l  = 0.0f;
+        float   attn_factor_l = 0.0f;
+        float   beta_fast_l   = 0.0f;
+        float   beta_slow_l   = 0.0f;
+
+        std::vector<ggml_tensor *> topk_of;     // top-k of each index source layer
+        std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
+        ggml_tensor * cand_sel    = nullptr;    // candidate blocks of the candidate source layer
+        int64_t       cand_n_comp = 0;          // compressed rows the candidate source scored
+
+        // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer and the decode gather
+        bool sparse = true;
+        // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
+        // the sorted top-k and the mask per top-k source
+        std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
+        std::map<int32_t, ggml_tensor *> gather_sel_of;
+        std::map<int32_t, ggml_tensor *> gather_mask_of;
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 
 struct llama_model_deepseek2ocr : public llama_model_base {
     llama_model_deepseek2ocr(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -1350,6 +1450,14 @@ struct llama_model_dflash : public llama_model_base {
         void build_dsv4(const llama_model & model, ggml_tensor * inp_pos,
                 llm_graph_input_attn_kv * inp_attn, llm_graph_input_attn_kv_iswa * inp_attn_iswa,
                 bool use_iswa, ggml_tensor * inp_tokens, ggml_tensor * tok_embd);
+
+        // DeepSeek-V4.1 backbone decoder (#165 P7, stock graph_dsv41): single-pass HC, no hc_head, plain rope, no
+        // per-head q norm, and every query of the block shares the anchor's window
+        void build_dsv41(const llama_model & model, ggml_tensor * inp_pos,
+                llm_graph_input_attn_kv_iswa * inp_attn, ggml_tensor * inp_tokens, ggml_tensor * tok_embd);
+
+        // rope (or its inverse) at the plain base on the last n_rot dims (V4.1 draft)
+        ggml_tensor * build_rope_tail41(ggml_tensor * t, ggml_tensor * pos, bool inverse) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

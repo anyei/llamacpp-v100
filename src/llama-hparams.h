@@ -10,8 +10,8 @@
 // bump if necessary
 #define LLAMA_MAX_LAYERS  512
 #define LLAMA_MAX_EXPERTS 512 // Qwen3 Next
-#define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
-#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
+#define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp, deepseek41 (all hash modules)
+#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp, deepseek41 (all hash modules)
 
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
@@ -264,7 +264,15 @@ struct llama_hparams {
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
+    bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft (#165 P7): lagged pre-mix, no hc_head
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
+
+    // DeepSeek-V4.1 (deepseek41): KV / top-k sharing across layers and candidate block selection
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_src;   // layer whose compressed KV this layer reads, -1 = none
+    std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_topk_src; // layer whose top-k this layer uses, -1 = none
+    int32_t  dsv41_cand_src         = -1;    // -1 = no candidate block selection
+    uint32_t dsv41_cand_topk_blocks = 0;
+    uint32_t dsv41_cand_block_size  = 0;
 
     // true when a DFlash drafter uses a DeepSeek-V4 backbone (MLA + MoE + hyper-connections)
     // instead of the original dense Qwen3-style backbone.
@@ -281,6 +289,13 @@ struct llama_hparams {
     uint32_t ple_eos_token_id    = 0;
     // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
     uint32_t ple_image_token_id  = 0;
+    // deepseek41: number of hash modules (one per Engram layer, constants stored back to back) and the
+    // Engram pad id (an index into the token map)
+    uint32_t ple_n_modules       = 1;
+    // deepseek41: embedding (image) rows store LLAMA_TOKEN_NULL as their token, so the Engram hash treats them as
+    // dead (mainline's ple_embd_token = NULL); qwen4exp keeps its image/EOS stand-in
+    bool     ple_embd_dead       = false;
+    uint32_t engram_pad_id       = 0;
     // unlike is_swa_impl and friends this is never read or written as a per-layer gguf array
     // (the file lists PLE layer indices), so it is not tied to the loader's uint32 array type
     // and can hold one bit per layer instead of one word

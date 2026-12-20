@@ -6,6 +6,8 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-row-reader.h"
+#include "llama-numa-split.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -194,6 +196,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek32(params);
         case LLM_ARCH_DEEPSEEK4:
             return new llama_model_deepseek4(params);
+        case LLM_ARCH_DEEPSEEK41:
+            return new llama_model_deepseek41(params);
         case LLM_ARCH_GLM_DSA:
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
@@ -541,6 +545,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }();
         const bool dsa_arch =
             ud->model->arch == LLM_ARCH_DEEPSEEK4  ||
+            ud->model->arch == LLM_ARCH_DEEPSEEK41 || // #165 (upstream counts it as dsv4)
             ud->model->arch == LLM_ARCH_DEEPSEEK32 ||
             ud->model->arch == LLM_ARCH_GLM_DSA;
         if (attn_owner >= 0 && (size_t) attn_owner < ud->n_devices && dsa_arch) {
@@ -638,6 +643,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // head, no per-head split; attn_output.weight does not even exist)
         const bool mirror_attn = hparams.is_mla() ||
             ud->model->arch == LLM_ARCH_DEEPSEEK4  ||
+            ud->model->arch == LLM_ARCH_DEEPSEEK41 || // #165
             ud->model->arch == LLM_ARCH_DEEPSEEK32 ||
             ud->model->arch == LLM_ARCH_GLM_DSA;
         if (mirror_attn &&
@@ -1423,6 +1429,9 @@ struct llama_model::impl {
 
     std::vector<gather_range> gather_ranges;
 
+    // #165 L5: gather tables read with O_DIRECT instead of through the mapping (gather_direct())
+    std::vector<std::pair<const ggml_tensor *, std::unique_ptr<llama_row_reader>>> row_readers;
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
@@ -1949,12 +1958,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // kept local until the mappings exist: pimpl->gather_ranges must only ever hold ranges that
     // were checked against a live mapping, since everything downstream indexes one
     std::vector<impl::gather_range> nominated;
-    if (llama_mmap_random_mode_get() != LLAMA_MMAP_RANDOM_OFF) {
+    // a model that reads its gather tables with O_DIRECT nominates them whatever LLAMA_MMAP_RANDOM says: the loader
+    // must never stream them into the page cache
+    const bool direct_gather = gather_direct() && !use_mlock;
+    if (llama_mmap_random_mode_get() != LLAMA_MMAP_RANDOM_OFF || direct_gather) {
         for (const ggml_tensor * t : gather_tables()) {
             const auto * w = t ? ml.get_weight(ggml_get_name(t)) : nullptr;
             if (w) {
                 nominated.push_back({ t, w->idx, w->offs, ggml_nbytes(w->tensor) });
                 ml.mmap_no_prefetch[w->idx].emplace_back(w->offs, ggml_nbytes(w->tensor));
+            }
+        }
+        for (auto & [_, ranges] : ml.mmap_no_prefetch) {
+            std::sort(ranges.begin(), ranges.end());
+        }
+    }
+
+    // #165 L1: split expert tensors are copied into anonymous per-node memory, so their file ranges are never
+    // prefetched (the page cache would otherwise hold a second copy of every expert)
+    std::vector<const ggml_tensor *> numa_tensors;
+    if (llama_numa_split_config().enabled) {
+        for (auto & [buft, ctx_ptr] : ml.ctx_map) {
+            if (buft != llama_numa_split_buft()) {
+                continue;
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_ptr.get()); t != nullptr; t = ggml_get_next_tensor(ctx_ptr.get(), t)) {
+                if (const auto * w = ml.get_weight(ggml_get_name(t))) {
+                    ml.mmap_no_prefetch[w->idx].emplace_back(w->offs, ggml_nbytes(w->tensor));
+                    numa_tensors.push_back(t);
+                }
             }
         }
         for (auto & [_, ranges] : ml.mmap_no_prefetch) {
@@ -2087,11 +2119,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
+    // #165 L1: free the page cache of the split experts' file ranges (left from earlier runs), so their nodes have
+    // room, then place the untouched pages: each node's rows first-touched by threads pinned to that node
+    if (!numa_tensors.empty()) {
+        for (const ggml_tensor * t : numa_tensors) {
+            const auto * w = ml.get_weight(ggml_get_name(t));
+            llama_numa_split_drop_cache(ml.files.at(w->idx)->file_id(), w->offs, ggml_nbytes(t));
+        }
+        llama_numa_split_place(numa_tensors.data(), numa_tensors.size());
+    }
+
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
+    }
+
+    if (!numa_tensors.empty()) {
+        llama_numa_split_register(numa_tensors.data(), numa_tensors.size());
     }
 
     if (use_mmap_buffer) {
@@ -2117,6 +2163,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_INFO("%s: LLAMA_MMAP_RANDOM: %s advised for random access, %.2f MiB%s\n",
                     __func__, ggml_get_name(r.tensor), r.len / 1024.0 / 1024.0,
                     random_mode == LLAMA_MMAP_RANDOM_DROP ? ", dropped cached pages" : "");
+        }
+
+        // #165 L5: opened here, while the loader's file descriptors are still open
+        if (direct_gather) {
+            for (const auto & r : pimpl->gather_ranges) {
+                const ggml_tensor * t = r.tensor;
+                auto rd = llama_row_reader::open(ggml_get_name(t), ml.files[r.idx]->file_id(), r.offs,
+                        ggml_row_size(t->type, t->ne[0]), t->ne[1], t->data);
+                if (rd) {
+                    pimpl->row_readers.emplace_back(t, std::move(rd));
+                }
+            }
         }
     }
 
@@ -2361,6 +2419,16 @@ void llama_model::pin_host_weight_buffers() {
             if (size == 0 || base == nullptr) {
                 continue;
             }
+            // page-locking would read a direct-read table (#165 L5) into memory in full
+            bool holds_direct = false;
+            for (const auto & [t, rd] : pimpl->row_readers) {
+                holds_direct = holds_direct || ((const char *) t->data >= base && (const char *) t->data < base + size);
+            }
+            if (holds_direct) {
+                LLAMA_LOG_INFO("%s: %s buffer of %.2f GiB not page-locked: it holds a table read with O_DIRECT\n",
+                        __func__, buft_name, size / 1024.0 / 1024.0 / 1024.0);
+                continue;
+            }
             char * start = (char *) ((uintptr_t) base & ~(uintptr_t) (page - 1));
             char * end   = (char *) (((uintptr_t) (base + size) + page - 1) & ~(uintptr_t) (page - 1));
             if (register_fn(start, (size_t) (end - start))) {
@@ -2377,6 +2445,15 @@ void llama_model::pin_host_weight_buffers() {
     LLAMA_LOG_INFO("%s: GGML_CUDA_REGISTER_HOST: %zu host weight buffer(s) page-locked, %.2f GiB in %.1f s%s\n", __func__,
             n_bufs, n_bytes / 1024.0 / 1024.0 / 1024.0, (ggml_time_us() - t0) / 1e6,
             n_failed ? " (some refused, see above)" : "");
+}
+
+llama_row_reader * llama_model::row_reader(const struct ggml_tensor * t) const {
+    for (const auto & [tt, rd] : pimpl->row_readers) {
+        if (tt == t) {
+            return rd.get();
+        }
+    }
+    return nullptr;
 }
 
 void llama_model::prefetch_rows(const struct ggml_tensor * t, const int32_t * rows, size_t n_rows) const {
@@ -3088,9 +3165,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
-                    if (arch == LLM_ARCH_DEEPSEEK4) {
+                    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
                         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
+                        // #165: deepseek41 shares this cache; its V4.1 layout is gated on the arch inside
                         res = new llama_kv_cache_dsv4(
                                 *this,
                                 params.type_k,
@@ -3103,6 +3181,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 cparams.n_seq_max,
                                 cparams.n_ubatch,
                                 1,
+                                arch == LLM_ARCH_DEEPSEEK41 ? cparams.n_rs_seq : 0, // #165 P7
                                 filter,
                                 reuse);
                     } else if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
@@ -3279,7 +3358,7 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here
-    if (model->arch == LLM_ARCH_DEEPSEEK4) {
+    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) {
         return 0;
     }
     return model->hparams.n_swa;
@@ -3365,6 +3444,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_PLM:
         case LLM_ARCH_CHATGLM:
         case LLM_ARCH_GRANITE:

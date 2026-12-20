@@ -936,6 +936,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int     blocks_per_iter_1warp = vdr * warp_size / qi;
         const int     nwarps                = calc_nwarps(type, c_ncols_dst, table_id);
         bool          use                   = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+        // #165 L4: on Volta also when a row takes two passes of the block (e.g. K = 1280 Q8_0: 40 blocks, the second
+        // pass 25 % busy): more rows per block hides it. Each row's sum order depends only on nwarps and the thread
+        // layout, not on rows per block, so the result is bit-identical. GGML_CUDA_SMALLK2=0 turns it off.
+        if (!use && ncols_dst == 1 && table_id == MMVQ_PARAMETERS_VOLTA && nwarps > 1 &&
+                blocks_per_row_x < 2 * nwarps * blocks_per_iter_1warp) {
+            static const bool on = []() { const char * e = getenv("GGML_CUDA_SMALLK2"); return e == nullptr || atoi(e) != 0; }();
+            use = on;
+        }
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
             GGML_TYPE_IQ3_XXS,

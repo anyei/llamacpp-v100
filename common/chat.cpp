@@ -470,6 +470,24 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
     return msgs;
 }
 
+// #165 P8 (as stock 6ffc54b77): DeepSeek V4.1 joins content blocks with "\n\n", images included, so media markers are
+// kept as separate text blocks instead of being glued to the text around them
+static json render_message_to_json_deepseek_v4_1(const std::vector<common_chat_msg> & msgs) {
+    json messages = json::array();
+    for (const auto & msg : msgs) {
+        if (msg.contains_media() && msg.content.empty()) {
+            common_chat_msg typed = msg;
+            for (auto & part : typed.content_parts) {
+                part.type = "text";
+            }
+            messages.push_back(typed.to_json_oaicompat(/* concat_typed_text= */ false));
+        } else {
+            messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
+        }
+    }
+    return messages;
+}
+
 static json render_message_to_json(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
     if (!c.supports_string_content && !c.supports_typed_content) {
         LOG_WRN("%s: Neither string content nor typed content is supported by the template. This is unexpected and may lead to issues.\n", __func__);
@@ -1937,10 +1955,28 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     // non-thinking generation prompt ends with a bare </think> instead of an empty
     // <think></think> pair.
     const bool is_v4 = tmpl.source().find("function_calls") == std::string::npos;
+    // #165 P6 (as stock 6ffc54b77 common/parsers/deepseek.cpp): V4.1 DSML tag names carry a leading space,
+    // e.g. <｜DSML｜ calls>, and the tool call block is named "calls"
+    const bool is_v41 = is_v4 && tmpl.source().find("｜DSML｜ calls>") != std::string::npos;
 
     std::optional<json> adjusted_messages;
     if (is_v4) {
         adjusted_messages = deepseek_v4_sort_tool_results(inputs.messages);
+    }
+
+    // V4.1 can declare tools on a system message instead of top-level "tools": parse calls to those too
+    json tools = inputs.tools;
+    if (is_v41 && !(tools.is_array() && !tools.empty()) && inputs.messages.is_array()) {
+        for (const auto & msg : inputs.messages) {
+            if (msg.value("role", "") == "system" && msg.contains("tools") && msg.at("tools").is_array()) {
+                if (!tools.is_array()) {
+                    tools = json::array();
+                }
+                for (const auto & tool : msg.at("tools")) {
+                    tools.push_back(tool);
+                }
+            }
+        }
     }
 
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
@@ -1955,7 +1991,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
         "</think>",
     };
 
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_tools           = tools.is_array() && !tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
@@ -1963,14 +1999,20 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     const std::string DSML         = "｜DSML｜";
     const std::string THINK_START  = "<think>";
     const std::string THINK_END    = "</think>";
-    const std::string TC_BLOCK     = is_v4 ? "tool_calls" : "function_calls";
-    const std::string FC_START     = "<" + DSML + TC_BLOCK + ">";
-    const std::string FC_END       = "</" + DSML + TC_BLOCK + ">";
-    const std::string INVOKE_START = "<" + DSML + "invoke";
-    const std::string INVOKE_END   = "</" + DSML + "invoke>";
-    const std::string PARAM_START  = "<" + DSML + "parameter";
-    const std::string PARAM_END    = "</" + DSML + "parameter>";
+    const std::string TAG_SP       = is_v41 ? " " : "";
+    const std::string TC_BLOCK     = is_v41 ? "calls" : is_v4 ? "tool_calls" : "function_calls";
+    const std::string FC_START     = "<" + DSML + TAG_SP + TC_BLOCK + ">";
+    const std::string FC_END       = "</" + DSML + TAG_SP + TC_BLOCK + ">";
+    const std::string INVOKE_START = "<" + DSML + TAG_SP + "invoke";
+    const std::string INVOKE_END   = "</" + DSML + TAG_SP + "invoke>";
+    const std::string PARAM_START  = "<" + DSML + TAG_SP + "parameter";
+    const std::string PARAM_END    = "</" + DSML + TAG_SP + "parameter>";
     const std::string GEN_PROMPT   = "<｜Assistant｜>";
+    const std::string TC_SEPARATOR = "\n\n";
+    if (is_v41) {
+        // the model may open a tool call straight out of its reasoning
+        data.thinking_end_tags.push_back(FC_START);
+    }
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -1989,7 +2031,10 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
 
         auto reasoning = p.eps();
         if (extract_reasoning && inputs.enable_thinking) {
-            reasoning = p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);
+            // V4.1 renders a continuation without reasoning as "<｜Assistant｜></think>" even in thinking mode,
+            // so consume the bare THINK_END too or it leaks into the content
+            reasoning = is_v41 ? p.optional((THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END) | p.literal(THINK_END))
+                               : p.optional(THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);
         } else if (extract_reasoning) {
             // Thinking disabled but reasoning extraction requested: the generation prompt
             // contains an empty <think></think> pair (V3.2) or a bare </think> (V4) that
@@ -2012,7 +2057,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
         }
 
         auto tool_choice = p.choice();
-        foreach_function(inputs.tools, [&](const json & tool) {
+        foreach_function(tools, [&](const json & tool) {
             const auto & function = tool.at("function");
             std::string  name     = function.at("name");
             auto params   = function.contains("parameters") ? function.at("parameters") : json::object();
@@ -2090,8 +2135,22 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                 p.literal(FC_START) + p.space() + tool_choice + p.space() + p.literal(FC_END));
         }
 
+        auto obligatory_tool_calls = tool_calls;
         if (!require_tools) {
             tool_calls = p.optional(tool_calls);
+        }
+
+        if (is_v41) {
+            // V4.1: reasoning may run straight into a tool call without a closing </think>
+            auto content_before_tools_v41 = p.negate(p.literal(THINK_START)) +
+                p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) + p.space();
+            if (extract_reasoning && inputs.enable_thinking) {
+                auto reasoning_with_tc = THINK_START +
+                    p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END })) +
+                    p.space() + obligatory_tool_calls;
+                return generation_prompt + (reasoning_with_tc | (reasoning + content_before_tools_v41 + tool_calls)) + end;
+            }
+            return generation_prompt + reasoning + content_before_tools_v41 + tool_calls + end;
         }
 
         auto content_before_tools = p.content(p.until(FC_START));
@@ -2103,7 +2162,7 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
     if (include_grammar) {
         data.grammar_lazy = !(has_response_format || (has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
-            foreach_function(inputs.tools, [&](const json & tool) {
+            foreach_function(tools, [&](const json & tool) {
                 const auto & function = tool.at("function");
                 auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
                 builder.resolve_refs(schema);
@@ -2979,11 +3038,13 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
     // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
     // The template source contains the token as a variable assignment, not as a literal in markup.
     // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
-    if (src.find("dsml_token") != std::string::npos &&
-        src.find("DSML") != std::string::npos &&
-        (src.find("function_calls") != std::string::npos ||
-         src.find("tool_calls") != std::string::npos)) {
-        LOG_DBG("Using specialized template: DeepSeek V3.2/V4\n");
+    // #165 P6: V4.1 tag names have a leading space and its template does not name the dsml_token variable
+    if ((src.find("dsml_token") != std::string::npos &&
+         src.find("DSML") != std::string::npos &&
+         (src.find("function_calls") != std::string::npos ||
+          src.find("tool_calls") != std::string::npos)) ||
+        src.find("｜DSML｜ calls>") != std::string::npos) {
+        LOG_DBG("Using specialized template: DeepSeek V3.2/V4/V4.1\n");
         return common_chat_params_init_deepseek_v3_2(tmpl, params);
     }
 
@@ -3026,7 +3087,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
-    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps());
+    params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
+                                       render_message_to_json_deepseek_v4_1(*messages_to_render) :
+                                       render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;
