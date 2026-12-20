@@ -39,6 +39,7 @@ CLASS = {
         "LLAMA_KV_WORKER_HOST", "LLAMA_SSD_STREAM_BUFFER",
         "LLAMA_SSD_STREAM_BUDGET", "LLAMA_SSD_STREAM_GPU",
         "LLAMA_SSD_STREAM_VRAM_BUDGET", "LLAMA_SSD_STREAM_SERIAL",
+        "LLAMA_NUMA_SPLIT",
     ],
     "tune": [
         "GGML_CUDA_FA_NO_VOLTA_SMALL", "GGML_CUDA_FA_SKIP_MASKED", "GGML_ALLOC_EXACT_PLAN",
@@ -73,6 +74,8 @@ CLASS = {
         "LLAMA_MOE_CACHE_RESERVE_MB", "LLAMA_MOE_CACHE_MAX_BATCH",
         "LLAMA_MOE_CACHE_INSERTS", "LLAMA_MOE_CACHE_STEP_MB",
         "LLAMA_MOE_CACHE_HOT_USES",
+        "LLAMA_ENGRAM_DIRECT", "LLAMA_ENGRAM_DIRECT_CACHE_ROWS", "LLAMA_ENGRAM_DIRECT_THREADS",
+        "LLAMA_MOE_DOORBELL_FAST_THREADS", "GGML_CUDA_SMALLK2",
     ],
     "diag": [
         "GGML_META_BOUNDARY_STATS", "GGML_META_TIMING", "GGML_META_DEBUG",
@@ -138,6 +141,10 @@ VAL_OVERRIDE = {
     "LLAMA_MOE_DOORBELL_STATS": "128",
     "GGML_CUDA_FA_SKIP_MASKED": "0",        # default on: the toggle exists to turn it off
     "GGML_ALLOC_EXACT_PLAN": "0",           # default on: the toggle exists to turn it off
+    "LLAMA_NUMA_SPLIT": "1,0.82",           # the X99's best share, its fast node is 1
+    "LLAMA_ENGRAM_DIRECT": "0",             # default on: the toggle exists to turn it off
+    "GGML_CUDA_SMALLK2": "0",               # default on: the toggle exists to turn it off
+    "LLAMA_MOE_DOORBELL_FAST_THREADS": "24",
 }
 
 UNIT_TYPES = {"us", "mib", "count", "bytes", "width", "int"}
