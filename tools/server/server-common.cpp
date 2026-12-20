@@ -1091,7 +1091,8 @@ json oaicompat_chat_params_parse(
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         if (reasoning_effort == "none") {
             inputs.enable_thinking = false;
-        } // other reasoning_effort values are model-specific and not yet handled
+        }
+        inputs.reasoning_effort = reasoning_effort; // other values are model-specific: see the template handlers
     }
 
     inputs.force_pure_content = opt.force_pure_content;

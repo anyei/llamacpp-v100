@@ -335,6 +335,9 @@ private:
     size_t size_v_bytes() const;
     size_t size_k_idx_bytes() const;
 
+    // false for a layer whose keys carry no RoPE: a K-shift leaves them as they are
+    bool layer_has_rope(int32_t il) const;
+
     ggml_tensor * build_rope_shift(
             const llama_cparams & cparams,
                    ggml_context * ctx,

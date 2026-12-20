@@ -199,6 +199,21 @@ typedef int(* mtmd_bitmap_lazy_callback)(
     mtmd_bitmap ** out_bitmap,
     char ** out_text);
 
+// mark a frame of a video, or a lazy bitmap that expands into one video
+MTMD_API void mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video);
+
+// how a model wants its videos, for the code that reads them
+enum mtmd_video_template {
+    MTMD_VIDEO_TEMPLATE_DEFAULT,      // the reader's own sampling and timestamps
+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "Time: X.Xs" before every pair of frames, "<|vid_frame_separator|>" between the pairs
+};
+struct mtmd_video_config {
+    enum mtmd_video_template tmpl;
+    float   fps;        // sampling rate, 0 = the reader's choice
+    int32_t max_frames; // at most this many frames, 0 = no limit
+};
+MTMD_API struct mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx);
+
 MTMD_API mtmd_bitmap * mtmd_bitmap_init_lazy(mtmd_context * ctx,
                                              const char * id, // usually set to file hash
                                              void * user_data,

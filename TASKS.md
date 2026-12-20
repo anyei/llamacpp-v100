@@ -807,3 +807,35 @@ expert parallel (eplocal)**, **distributed fleet — layer split**, and
 - 2026-12-20 - `--numa-split auto` plus a fix of the bus rule (it sent one missed expert a layer over PCIe and waited): 1 V100 14.2
   -> ~29 t/s, 2 V100s 17.3 -> ~34; 17k prompt 179 / 196 t/s; KLD 0.0043. Docs in the Lapilli branch: `docs/tasks/linked-gguf-pack.md`,
   `docs/tasks/numa-split.md`. Not tested: vision, 3 cards, other models with the bus change.
+
+## #167 — Muse Glimmer 1.5 30B on the fork, full support (text, DFlash drafter, chat and tools, images, video) (FILED 2026-12-20; DONE on branch `167`, not pushed / merged / rolled)
+
+- **2026-12-20 - DONE on branch `167`** (seven commits, code-reviewed, 9 findings fixed): text, chat with tools and JSON, DFlash drafter, images,
+  video, one and two GPUs. KL against stock 0.000004. DFlash 47.0-48.3 t/s on one V100 (stock 48.8-50.6), 62.6 on two. Results, open points and
+  older bugs found on the way: `docs/muse-glimmer-plan.md`, section Results. Waits for the user: push, merge, image.
+- **2026-12-20 - FILED** (user: "support for the latest muse glimmer 1.5 for our llamacpp-v100 I know stock llamacpp has support but I want to
+  check if our fork supports it, if it doesn't I want full support"). **Checked: the fork does NOT support it.** The X99 launcher's image
+  refuses the file at load: `unknown model architecture: 'muse-glimmer'`; `git grep -i glimmer` on master 3e96523a6 finds nothing.
+- Model: dense, 52 layers, n_embd 6656, 32 heads / 2 KV heads, sliding window 2048 (3 of 4 layers), sigmoid attention gate, final logit
+  softcap 20, context 1,048,576, tokenizer `inkling2`. On 10.5.6.2 `~/server/models/muse-glimmer1.5/`: `UD-Q4_K_XL` (15.7 GB) and the DFlash
+  drafter Q4_K_M (1.9 GB). The mmproj is not downloaded (unsloth: BF16 3.85 GB, Q8_0 2.06 GB, Q4_K_M 1.66 GB).
+
+| Part | Fork today | Mainline source (upstream/master 3e09b6332) | Size |
+|---|---|---|---|
+| Text model | missing | `src/models/muse-glimmer.cpp` (189 lines, #26841) + arch, hparams, tensor entries | small |
+| Tokenizer `inkling2` | missing | `llama-vocab.cpp`: the GPT-4o split, no BOS, `ignore_merges` | tiny; the fork already has every piece it uses |
+| DFlash drafter | mostly there: DFlash2 code from #138 (conv mixing, selector tensors, sliding window) | `src/models/dflash.cpp` | the target must expose its per-layer inputs; to be tested with this drafter |
+| Chat: thinking, tool calls, JSON schema | missing | `common/parsers/muse-glimmer.cpp` (142 lines, with fixes #26879, #29242, #29615) + detection in `chat.cpp` | small; the fork keeps its parsers inside `chat.cpp` |
+| Images | missing | `tools/mtmd/models/muse-glimmer.cpp` (139 lines) + preprocessing; 1.5 needs #35153 (2026-12-18) and #35195 | medium: mainline split `clip.cpp` into new files, so this is a port, not a copy |
+| Video | missing for this model | #35153, #35170 | medium, on top of images |
+| Converter, saver, tests | missing | `conversion/muse_glimmer.py`, #29042, test-chat / test-llama-archs cases | small |
+| Wizard / launcher | n/a | - | a saved config, new image |
+
+- The stock image on 10.5.6.2 (6ffc54b77, 2026-09-24) runs 1.5 as text and with DFlash, but is older than 1.5's vision support, so images
+  need a newer stock build as the reference.
+- **Bar to meet or beat** (stock, 1 V100, 131,072 context, measured 2026-12-19): plain 37.9 t/s; DFlash n-max 2 51.0 greedy / 48.8 at
+  temperature 1; prompt ~710 t/s; 19.7 GB VRAM with the drafter.
+- Steps: plan doc + review -> text + tokenizer (logits equal to stock) -> chat -> DFlash -> images -> video -> 2 V100s and the fork's own
+  features -> no-regression checks on the other models -> image. Gates: token ids and KL against stock, texts read, speed at or above the bar.
+- Open for the user: the mmproj size to download; whether video is wanted in the first round; whether Muse Spark (the same family, a large MoE
+  with audio) stays out.
