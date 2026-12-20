@@ -1554,18 +1554,28 @@ void ggml_cpu_numa_split_register(const void * data, size_t nbytes, int64_t spli
             return;
         }
     }
+    // a slot freed by unregister first: the fields, then data (readers match on data)
+    for (int i = 0; i < n; ++i) {
+        if (__atomic_load_n(&g_numa_split[i].data, __ATOMIC_ACQUIRE) == NULL) {
+            g_numa_split[i].nbytes    = nbytes;
+            g_numa_split[i].split_row = split_row;
+            g_numa_split[i].fast_node = fast_node;
+            __atomic_store_n(&g_numa_split[i].data, (const char *) data, __ATOMIC_RELEASE);
+            return;
+        }
+    }
     GGML_ASSERT(n < GGML_NUMA_SPLIT_MAX);
     g_numa_split[n] = (struct ggml_numa_split_entry) { (const char *) data, nbytes, split_row, fast_node };
     atomic_store_explicit(&g_numa_split_n, n + 1, memory_order_release);
 }
 
 void ggml_cpu_numa_split_unregister(const void * base, size_t size) {
-    // a freed buffer's entries: mark dead (data = NULL); the slot is not reused
+    // a freed buffer's entries: mark dead (data = NULL); register reuses the slot
     const int n = atomic_load_explicit(&g_numa_split_n, memory_order_acquire);
     for (int i = 0; i < n; ++i) {
         const char * d = g_numa_split[i].data;
         if (d != NULL && d >= (const char *) base && d < (const char *) base + size) {
-            g_numa_split[i].data = NULL;
+            __atomic_store_n(&g_numa_split[i].data, (const char *) NULL, __ATOMIC_RELEASE);
         }
     }
 }

@@ -1977,6 +1977,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // #165 L1: split expert tensors are copied into anonymous per-node memory, so their file ranges are never
     // prefetched (the page cache would otherwise hold a second copy of every expert)
     std::vector<const ggml_tensor *> numa_tensors;
+    std::vector<ggml_backend_buffer_t> numa_mlock_bufs;
     if (llama_numa_split_config().enabled) {
         for (auto & [buft, ctx_ptr] : ml.ctx_map) {
             if (buft != llama_numa_split_buft()) {
@@ -2068,7 +2069,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
-            if (use_mlock && ggml_backend_buffer_is_host(buf)) {
+            if (use_mlock && ggml_backend_buffer_is_host(buf) && buft == llama_numa_split_buft()) {
+                numa_mlock_bufs.push_back(buf); // locked after llama_numa_split_place: locking faults the pages in here
+            } else if (use_mlock && ggml_backend_buffer_is_host(buf)) {
                 pimpl->mlock_bufs.emplace_back(new llama_mlock);
                 auto & mlock_buf = pimpl->mlock_bufs.back();
                 mlock_buf->init   (ggml_backend_buffer_get_base(buf));
@@ -2128,6 +2131,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         llama_numa_split_place(numa_tensors.data(), numa_tensors.size());
     }
+    for (ggml_backend_buffer_t buf : numa_mlock_bufs) {
+        pimpl->mlock_bufs.emplace_back(new llama_mlock);
+        auto & mlock_buf = pimpl->mlock_bufs.back();
+        mlock_buf->init   (ggml_backend_buffer_get_base(buf));
+        mlock_buf->grow_to(ggml_backend_buffer_get_size(buf));
+    }
 
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
@@ -2152,29 +2161,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a nominated tensor that did not end up served from its mapping was offloaded or copied
         // into a buffer, and nothing will gather out of the file. drop it rather than advise it
         for (const auto & r : nominated) {
-            if (r.idx < pimpl->mappings.size() && pimpl->mappings[r.idx]->contains(r.tensor->data, r.len)) {
-                pimpl->gather_ranges.push_back(r);
+            if (!(r.idx < pimpl->mappings.size() && pimpl->mappings[r.idx]->contains(r.tensor->data, r.len))) {
+                continue;
             }
+            // #165 L5: opened here, while the loader's file descriptors are still open
+            bool direct = false;
+            if (direct_gather) {
+                const ggml_tensor * t = r.tensor;
+                auto rd = llama_row_reader::open(ggml_get_name(t), ml.files[r.idx]->file_id(), r.offs,
+                        ggml_row_size(t->type, t->ne[0]), t->ne[1], t->data);
+                if (rd) {
+                    pimpl->row_readers.emplace_back(t, std::move(rd));
+                    direct = true;
+                }
+            }
+            // nominated only for the reader, which did not open: the mapping is read as the user set it
+            if (!direct && random_mode == LLAMA_MMAP_RANDOM_OFF) {
+                continue;
+            }
+            pimpl->gather_ranges.push_back(r);
         }
 
+        // advised as before #169: what the user asked for, and the reader's tables whatever the setting
         for (const auto & r : pimpl->gather_ranges) {
             pimpl->mappings[r.idx]->advise_random_range(r.offs, r.len, random_mode == LLAMA_MMAP_RANDOM_DROP);
 
             LLAMA_LOG_INFO("%s: LLAMA_MMAP_RANDOM: %s advised for random access, %.2f MiB%s\n",
                     __func__, ggml_get_name(r.tensor), r.len / 1024.0 / 1024.0,
                     random_mode == LLAMA_MMAP_RANDOM_DROP ? ", dropped cached pages" : "");
-        }
-
-        // #165 L5: opened here, while the loader's file descriptors are still open
-        if (direct_gather) {
-            for (const auto & r : pimpl->gather_ranges) {
-                const ggml_tensor * t = r.tensor;
-                auto rd = llama_row_reader::open(ggml_get_name(t), ml.files[r.idx]->file_id(), r.offs,
-                        ggml_row_size(t->type, t->ne[0]), t->ne[1], t->data);
-                if (rd) {
-                    pimpl->row_readers.emplace_back(t, std::move(rd));
-                }
-            }
         }
     }
 
@@ -2197,7 +2211,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 for (auto & buf : bufs) {
                     if (ggml_backend_buffer_is_host(buf.get())) {
                         const char * n = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf.get()));
-                        if (n && (strcmp(n, "CPU") == 0 || strncmp(n, "CPU_Mapped", 10) == 0)) {
+                        if (n && (strcmp(n, "CPU") == 0 || strncmp(n, "CPU_Mapped", 10) == 0 || strcmp(n, "CPU_NUMA") == 0)) {
                             host_bytes += ggml_backend_buffer_get_size(buf.get());
                         }
                     }
@@ -2408,10 +2422,12 @@ void llama_model::pin_host_weight_buffers() {
             if (!ggml_backend_buffer_is_host(buf.get())) {
                 continue;
             }
-            // the plain CPU buffer type ("CPU") and the mapped-GGUF type ("CPU_Mapped", a separate buft); skip the
-            // GPU's pinned host type (CUDA_Host: already page-locked) and the repacked / AMX extra types
+            // the plain CPU buffer type ("CPU"), the mapped-GGUF type ("CPU_Mapped", a separate buft) and the NUMA
+            // row-split experts ("CPU_NUMA", already placed: page-locking does not move pages); skip the GPU's pinned host
+            // type (CUDA_Host: already page-locked) and the repacked / AMX extra types
             const char * buft_name = ggml_backend_buft_name(ggml_backend_buffer_get_type(buf.get()));
-            if (buft_name == nullptr || (strcmp(buft_name, "CPU") != 0 && strncmp(buft_name, "CPU_Mapped", 10) != 0)) {
+            if (buft_name == nullptr || (strcmp(buft_name, "CPU") != 0 && strncmp(buft_name, "CPU_Mapped", 10) != 0 &&
+                    strcmp(buft_name, "CPU_NUMA") != 0)) {
                 continue;
             }
             const size_t size = ggml_backend_buffer_get_size(buf.get());

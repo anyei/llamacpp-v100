@@ -70,8 +70,9 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     }
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     hparams.set_swa_pattern(0);
-    // TODO(#165 P8 vision): upstream sets non_causal_type = SWA_FULL (image spans attend both ways); the fork has
-    // no such field yet
+    // V4 (upstream deepseek4.cpp) sets non_causal_type = SWA_FULL for its bidirectional image spans. V4.1 does not need
+    // it: stock decodes deepseek41v image blocks causally (mtmd: "as deepseek4v: markers come from the encoder, the block
+    // is decoded causally"), and so does the fork
 
     // the deepseek41 part (upstream deepseek41.cpp load_arch_hparams)
     if (hparams.indexer_top_k == 0) {
@@ -1355,11 +1356,14 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & model, const
                     t = slice_4d(t);
                 }
                 cand_sel = slice_4d(cand_sel);
-
-                gather_k_of.clear();
-                gather_sel_of.clear();
-                gather_mask_of.clear();
             }
+
+            // the cached gather masks were built from the full raw mask (and the rows before slicing): the layers after
+            // the prune read the pruned mask, also when no row is sliced, so a cache hit on a source layer before the
+            // prune would attend to raw cells these layers never wrote
+            gather_k_of.clear();
+            gather_sel_of.clear();
+            gather_mask_of.clear();
 
             inp_dsv4 = inp_dsv4_pruned.get();
         }

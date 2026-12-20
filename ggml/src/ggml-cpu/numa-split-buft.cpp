@@ -30,6 +30,8 @@ void ns_free(ggml_backend_buffer_t buf) {
     ggml_cpu_numa_split_unregister(ctx->base, ctx->size);
 #if defined(__linux__)
     munmap(ctx->base, ctx->size);
+#elif defined(_WIN32)
+    _aligned_free(ctx->base);
 #else
     free(ctx->base);
 #endif
@@ -90,6 +92,11 @@ ggml_backend_buffer_t ns_alloc(ggml_backend_buffer_type_t buft, size_t size) {
         return nullptr;
     }
     madvise(base, size, MADV_NOHUGEPAGE);
+#elif defined(_WIN32)
+    base = _aligned_malloc(size, NS_PAGE);
+    if (base == nullptr) {
+        return nullptr;
+    }
 #else
     base = aligned_alloc(NS_PAGE, size);
     if (base == nullptr) {
