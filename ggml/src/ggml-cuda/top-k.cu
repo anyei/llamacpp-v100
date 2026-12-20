@@ -222,6 +222,29 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// The gather leaves the entries of a row in the order its blocks ran. Give them the order of the argsort path (value
+// descending, then index): samplers with a fixed seed draw from the candidates in this order.
+static __global__ void top_k_radix_sort(const float * __restrict__ src, int * __restrict__ dst, int ncols, int k) {
+    constexpr int MAX_K = 64;
+    __shared__ int      idx[MAX_K];
+    __shared__ uint32_t key[MAX_K];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tid < k) {
+        idx[tid] = dst[(size_t) row * k + tid];
+        key[tid] = top_k_float_to_ordered(src[(size_t) row * ncols + idx[tid]]);
+    }
+    __syncthreads();
+    if (tid < k) {
+        int rank = 0;
+        for (int i = 0; i < k; ++i) {
+            rank += key[i] > key[tid] || (key[i] == key[tid] && idx[i] < idx[tid]);
+        }
+        dst[(size_t) row * k + rank] = idx[tid];
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -257,6 +280,9 @@ static void top_k_radix_cuda(
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                 src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+
+        static_assert(TOP_K_RADIX_MAX_K <= 64);
+        top_k_radix_sort<<<iter_nrows, 64, 0, stream>>>(src, dst, ncols, k);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;

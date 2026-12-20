@@ -86,3 +86,31 @@ checked there and refused cleanly if it does not work.
 | 5 | `inkling2` clears the BOS id BEFORE the GGUF's own ids are read; the order matters | Same place as mainline |
 | 6 | The sliding pattern may be a number (1.0) or an array (1.5 file: booleans) | M1 prints the pattern: every 4th layer full |
 | 7 | The plan had no check that the drafter change for embeddings batches leaves DeepSeek 4.1 (DSpark shares the class) alone | M7: `test-llama-archs`; a DSpark run with an image is listed as not tested in #165 and stays so unless it fits the night |
+
+## Results (2026-12-20)
+
+Branch `167`, seven commits, not pushed or merged, no image built. X99, V100 32 GB, UD-Q4_K_XL; stock = mainline 3e09b6332.
+
+| Check | Result |
+|---|---|
+| Quality against stock (KL) | 0.000004 on one GPU, 0.000037 with `-sm tensor` on two; stock's own noise is 0.000005 |
+| Token ids, chat prompts | Equal to stock, except: typed text parts are joined with a newline (older engine), `none` = low, `max` = xhigh |
+| Speed, one GPU | plain 36.8 t/s (stock 37.9); DFlash n-max 2: 47.0 at temp 0, 48.3 at temp 1 (stock 50.6 / 48.8) |
+| Speed, two GPUs `-sm tensor` | plain 52.2; DFlash 62.6 / 60.9 (measured before the review fixes) |
+| Prompt, one GPU with the drafter | 15k tokens: 627 t/s (stock 701) |
+| Images | PNG input equal, all 1,269 compared graph nodes match up to rounding; JPEG differs slightly (mainline moved to another decoder) |
+| Video | Same token counts and time stamps as stock on 4 clips (3 of them re-read after the review fixes) |
+| Other uses | 2 slots, q8_0 cache, `-sm layer`, `-sm tensor` also with `-ts 2,1`, cache reuse, context shift (needs `--swa-full`) |
+| Other models | Qwen3.8 27B: 5 of 5 texts identical to master without a drafter; its DFlash 76.2 -> 79.8 t/s, same text |
+
+Code review: 9 findings, all fixed (commit 7): `$ref` in JSON schemas, tool call after a second round of thinking, thinking budget, effort for the
+1.0 template, uneven-rate and endless videos, tokenizer hash in the converter, gate slices under an uneven `-sm tensor`, fixed order of the GPU top-k.
+
+Not tested: Muse Glimmer 1.0 with a real model, the converter on the original checkpoint, three GPUs, RPC, the Kepler build.
+
+Left, found on the way and older than this branch:
+- Qwen with a DFlash drafter fails on every image or video (error 500): M-RoPE positions jump, the drafter's cache wants them consecutive.
+- Two photos of one size reach Qwen as one image (the video frame pairing).
+- `test-llama-archs` dies at random with "CUDA error: invalid argument"; not with `GGML_CUDA_REGISTER_HOST=0`. Suspect: copies that cross the edge of a page-locked region (not proven).
+- `test-llama-archs`: `deepseek32` asserts in the meta backend.
+- Speed still open: stock quantizes a matmul input once for several readers (141 against 464 quantize calls per DFlash round).

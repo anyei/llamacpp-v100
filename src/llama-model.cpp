@@ -870,7 +870,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
                 return {granularity_q};
             }
-            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+            // the gate of Muse Glimmer multiplies the attention output element by element: both need the same slices
+            if (std::regex_match(tensor_name, pattern_attn_out_weight) ||
+                    (ud->model->arch == LLM_ARCH_MUSE_GLIMMER && std::regex_match(tensor_name, pattern_attn_gate_weight))) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_q};
             }

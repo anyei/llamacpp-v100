@@ -5894,6 +5894,18 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_with_content_and_tool_call("Hello, world!\nWhat's up?", "special_function", "{\"arg1\":1}"))
             .run();
 
+        // an answer, more thinking, then the call: the call must not be lost
+        {
+            auto expected = message_with_content_and_tool_call("Let me check.", "special_function", "{\"arg1\":1}");
+            expected.reasoning_content = "need the tool";
+            tst.test(" to=user<|message|>Let me check.<|eom|><|start|>assistant to=self<|message|>need the tool<|eom|>"
+                     "<|start|>assistant" + call)
+                .tools({ special_function_tool })
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .expect(expected)
+                .run();
+        }
+
         // commentary without tools
         tst.test(" to=commentary<|message|>One moment. <|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)

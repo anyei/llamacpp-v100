@@ -808,8 +808,11 @@ expert parallel (eplocal)**, **distributed fleet — layer split**, and
   -> ~29 t/s, 2 V100s 17.3 -> ~34; 17k prompt 179 / 196 t/s; KLD 0.0043. Docs in the Lapilli branch: `docs/tasks/linked-gguf-pack.md`,
   `docs/tasks/numa-split.md`. Not tested: vision, 3 cards, other models with the bus change.
 
-## #167 — Muse Glimmer 1.5 30B on the fork, full support (text, DFlash drafter, chat and tools, images, video) (FILED 2026-12-20 by the user; NOT STARTED - plan doc + review first)
+## #167 — Muse Glimmer 1.5 30B on the fork, full support (text, DFlash drafter, chat and tools, images, video) (FILED 2026-12-20; DONE on branch `167`, not pushed / merged / rolled)
 
+- **2026-12-20 - DONE on branch `167`** (seven commits, code-reviewed, 9 findings fixed): text, chat with tools and JSON, DFlash drafter, images,
+  video, one and two GPUs. KL against stock 0.000004. DFlash 47.0-48.3 t/s on one V100 (stock 48.8-50.6), 62.6 on two. Results, open points and
+  older bugs found on the way: `docs/muse-glimmer-plan.md`, section Results. Waits for the user: push, merge, image.
 - **2026-12-20 - FILED** (user: "support for the latest muse glimmer 1.5 for our llamacpp-v100 I know stock llamacpp has support but I want to
   check if our fork supports it, if it doesn't I want full support"). **Checked: the fork does NOT support it.** The X99 launcher's image
   refuses the file at load: `unknown model architecture: 'muse-glimmer'`; `git grep -i glimmer` on master 3e96523a6 finds nothing.

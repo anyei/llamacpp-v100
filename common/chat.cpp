@@ -2979,12 +2979,20 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
         } else if (!effort.empty()) {
             context["reasoning_effort"] = effort;
         }
+        // the 1.0 template has another name for it
+        if (context.contains("reasoning_effort") &&
+                !(inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_strength"))) {
+            context["reasoning_strength"] = context.at("reasoning_effort");
+        }
     }
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
+
+    data.thinking_start_tag = " to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
 
     data.preserved_tokens = {
         "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
@@ -3042,6 +3050,8 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
                                               p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+
+        auto more_msgs  = p.zero_or_more(p.literal("<|eom|>") + p.zero_or_more(start + aside) + start + final_msg);
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
@@ -3106,11 +3116,12 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
                 return p.zero_or_more(start + aside) + start + tool_calls;
             }
-            auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
-            return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
+            // the model may think again after a message to the user, then write another one or call a tool
+            auto trailing_calls = p.optional(p.literal("<|eom|>") + p.zero_or_more(start + aside) + start + tool_calls);
+            return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + more_msgs + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
+        return p.zero_or_more(start + aside) + start + final_msg + more_msgs;
     });
 
     data.parser = parser.save();
@@ -3123,6 +3134,10 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
                 auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
                 builder.resolve_refs(schema);
             });
+            if (has_response_format) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
         // a message to a tool, also as the first of the turn (its "<|start|>assistant" is the generation prompt)

@@ -673,6 +673,7 @@ struct mtmd_helper_video {
     std::vector<int32_t> frame_indices;
     float                src_fps    = 0.0f;
     size_t               next_index = 0;
+    int32_t              max_frames = 0; // of the model, 0 = no limit
     int32_t              src_frame  = 0; // source frames read so far
     mtmd_bitmap *        pending_frame = nullptr; // returned after its timestamp
 
@@ -681,11 +682,20 @@ struct mtmd_helper_video {
     }
 
     // Muse Glimmer: 2 fps, an even number of frames, spread over the video as its reference processor does
-    void sample_muse_glimmer(const mtmd_video_config & cfg, int32_t n_src, float fps) {
-        if (n_src <= 0) {
-            fps_target = cfg.fps; // unknown length: let ffmpeg sample
+    void sample_muse_glimmer(const mtmd_video_config & cfg, int32_t nb_frames, float duration, float fps) {
+        max_frames = cfg.max_frames;
+
+        // The indices below count frames of a constant rate, which is also what ffmpeg sends without a filter. A screen
+        // recording may hold fewer frames than its rate says, or state the rate of its clock: let ffmpeg sample by time
+        const double n_const     = (double) duration * (double) fps;
+        const bool   is_constant = duration > 0.0f && fps <= 240.0f &&
+            (nb_frames <= 0 || std::fabs(nb_frames - n_const) <= std::max(2.0, 0.01 * n_const));
+        if (!is_constant) {
+            fps_target = duration > 0.0f ? std::min(cfg.fps, (float) cfg.max_frames / duration) : cfg.fps;
             return;
         }
+        const int32_t n_src = nb_frames > 0 ? nb_frames : std::max(1, (int32_t) std::nearbyint(n_const));
+
         int32_t n = (int32_t) ((double) n_src * (double) cfg.fps / (double) fps);
         n = std::min(n, std::min(cfg.max_frames, n_src));
         n = std::max(2, (n / 2) * 2);
@@ -836,10 +846,7 @@ struct mtmd_helper_video {
         const mtmd_video_config cfg = mtmd_get_video_config(mctx);
         tmpl = cfg.tmpl;
         if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
-            if (n_frames_orig <= 0 && duration > 0.0f) { // some containers (webm) do not say
-                n_frames_orig = (int32_t) std::nearbyint((double) duration * (double) orig_fps);
-            }
-            sample_muse_glimmer(cfg, n_frames_orig, orig_fps);
+            sample_muse_glimmer(cfg, n_frames_orig, duration, orig_fps);
         }
         info.width    = width;
         info.height   = height;
@@ -945,6 +952,10 @@ struct mtmd_helper_video {
     }
 
     mtmd_bitmap * read_next_frame() {
+        if (max_frames > 0 && current_frame >= max_frames) {
+            LOG_WRN("%s: the video is longer than the %d frames the model takes, the rest is left out\n", __func__, max_frames);
+            return nullptr;
+        }
         if (frame_indices.empty()) {
             if (!read_raw_frame()) return nullptr;
         } else {
