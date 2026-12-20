@@ -98,3 +98,20 @@ User: "code review the changes we did for DeepSeek support", then "go ahead with
 
 `test-llama-archs`, every arch on CPU: same as branch 165 (114 OK of 141; the rest are the same skips and the two known load errors).
 Tools: `llama.cpp-work/169-tools` (prune-hash, clip-thin, numa-slots, the shared-top-k test model). Not tested on a GPU yet.
+
+### GPU check on the real model (2026-12-20 evening, X99, one V100 = GPU 1, shape A with DSpark; no GPU errors)
+
+Baseline = master's exact code (built from 165 af9ad7047, `build165m`); new = `169-ds-review`.
+
+| Check | master | 169 |
+|---|---|---|
+| first-token top-5 probabilities, prompts of 4,100 / 4,120 / 8,200 / 600 tokens (`-ub 4096`: last pieces of 4, 24, 8 tokens) | reference | identical on all four |
+| same, `LLAMA_DSV41_PRUNE=0` | 0.9643 vs 0.9753 for the top token at 4,100 | (pruning's known batch-size effect, not new) |
+| chat, 6 prompts, temp 0, decode t/s | 16.14 | 16.65 / 16.93 |
+| chat texts | differ between two runs of the same build (0 of 6 equal): DSpark + threaded CPU experts are not run-to-run exact, so text identity is not a gate on this shape | |
+| images 640x480 / 150000x2 / 1x300000 / 300000x1 | 1x300000 kills the server (GGML_ASSERT in resize) | all four answered |
+
+The 1214 file has kv sources 2, 8, 14, 20 and index sources up to 36, so layers 21-23 reuse layer 20's top-k right after the prune: the
+finding-1 case exists in the real model. The probabilities did not move on these prompts; the fix is a safety fix with no measured change.
+Not checked on a GPU: page-locking of CPU_NUMA (the default rule leaves 1214 unpinned: the Engram table already exceeds half the RAM),
+mlock after placement, the reader-failure advice path, Windows.
