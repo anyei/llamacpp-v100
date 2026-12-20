@@ -2861,7 +2861,11 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(nfloats % n_tokens == 0);
 
         const size_t row_floats = nfloats / n_tokens;
-        GGML_ASSERT(row_floats == model.hparams.n_embd);
+        if (row_floats != model.hparams.n_embd) {
+            // e.g. qwen4exp exports its hc-wide residual: a drafter that reads layer inputs cannot use it
+            GGML_ABORT("layer %u input has %zu floats per token, not n_embd = %u: this model cannot feed a layer-input drafter",
+                    il, row_floats, model.hparams.n_embd);
+        }
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 

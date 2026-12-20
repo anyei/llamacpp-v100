@@ -1223,6 +1223,9 @@ mtmd_image_preproc_out mtmd_image_preprocessor_deepseek41v::preprocess(const cli
             new_w = round_half_even((double) orig.width / orig.height * best_height);
         }
     }
+    // a very long and thin image rounds its short side to 0 (PIL refuses that size): keep one pixel, the pad fills the rest
+    new_w = std::max(new_w, 1);
+    new_h = std::max(new_h, 1);
     clip_image_u8 resized;
     img_tool::resize(img, resized, {new_w, new_h}, hparams.image_resize_algo, PAD_NONE);
 

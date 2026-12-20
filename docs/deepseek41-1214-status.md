@@ -78,3 +78,23 @@ Do not use the drafter with `-ub 8192` on one card (31.9 of 32 GB). Vision + dra
   changed): could cost it acceptance.
 - glm5-next and kimi-linear synthetic models fail to reload, as on master.
 - KV state files of deepseek41 saved before f260e64a9 cannot be read.
+
+## 2026-12-20: code review of the merged #165 code (branch `169-ds-review`, local)
+
+User: "code review the changes we did for DeepSeek support", then "go ahead with the review fixes". Range f5ac4044a^1..f5ac4044a,
+9 findings, each checked against the code. 8 fixed, 1 was not a bug (V4.1 images: stock decodes them causally on purpose).
+
+| # | Finding | Fix | Checked (CPU, coordinator; the X99 is down) |
+|---|---|---|---|
+| 1 | After the prompt prune, a layer that reuses the top-k of a layer before it also reused that layer's gather mask, built from the full raw mask | the gather caches are dropped whenever the pruned input takes over | test model with layer 5 reusing layer 4's top-k: before, `comp_kq_mask_sel-5` built once in two graphs (reused); after, twice. Logits identical on 4 shapes (the cells were written in these shapes) |
+| 2 | A very long, thin image (100000x1) rounds a side to 0 and aborts the server | the short side is kept at 1 pixel, the pad fills the rest | before: GGML_ASSERT; after: 4 extreme shapes give 1024 tokens |
+| 3 | Image spans attend causally | none: stock does the same ("decoded causally"), only V4 images are bidirectional. TODO comment corrected | stock source 6ffc54b77 |
+| 4 | `CPU_NUMA` expert buffers were not page-locked (name check) | counted and registered like `CPU` | by reading (needs a GPU); default rule unchanged on the X99 (the Engram table already exceeds half the RAM) |
+| 5 | `--mlock` faulted the `CPU_NUMA` pages in on the loading thread before placement | those buffers are locked after `llama_numa_split_place` | by reading (needs two nodes) |
+| 6 | A qwen4exp layer-input target died on a bare assert | clear message: this model cannot feed a layer-input drafter (it never could: rows are hc-wide) | by reading |
+| 7 | The Engram table was advised random even with `LLAMA_MMAP_RANDOM` off when the O_DIRECT reader failed to open | readers open first; a table the reader does not serve is advised only if the user asked | reader-served tables unchanged (advice, hashes); the failure path could not be forced on this kernel |
+| 8 | The NUMA split table (1024) never reused slots: ~8 loads in one process aborted | dead slots are reused (fields first, then the data pointer, release order) | before: assert after 5 loads x 200; after: 50 loads OK |
+| 9 | Windows: `aligned_alloc` | `_aligned_malloc` / `_aligned_free` | not built (no Windows toolchain here) |
+
+`test-llama-archs`, every arch on CPU: same as branch 165 (114 OK of 141; the rest are the same skips and the two known load errors).
+Tools: `llama.cpp-work/169-tools` (prune-hash, clip-thin, numa-slots, the shared-top-k test model). Not tested on a GPU yet.
