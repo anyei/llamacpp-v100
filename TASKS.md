@@ -771,8 +771,15 @@ expert parallel (eplocal)**, **distributed fleet — layer split**, and
   KL 0.0008; P9 routing is flat (ideal static cache 31 % at 15 GB, 51 % at 38 GB); P10 ~18 GB VRAM free for
   experts. 1 V100 today: 7.5 t/s (-cmoe), same as stock. Next: levers L0/L5/L1 (CPU side decides 1-V100
   speed), then P6 chat, P7 DSpark, P8 vision. Needs the user: node-0 DIMM check (L1 split ratio).
+- 2026-12-19 - ALL STEPS DONE on branch `165` (`docs/deepseek41-1214-status.md` there: results, flags, decisions, gaps):
+  DSpark, chat, vision, NUMA row split, 2 and 3 V100s. Decode with DSpark: 1 V100 17.27 t/s (stock best 13.1), 2 V100s 18.15
+  (stock 15.7-15.9), 3 V100s 19.15 (3+3+2 expert layers on the cards, `-ub 2048`). 17k prompt: 98.5 / 108.9 / 112.6 t/s, 152
+  without the drafter. KL vs stock 0.0034. Not merged, no image built.
+- 2026-12-20 - Lapilli overtook it on the same file (#166): ~29 t/s on 1 V100, ~34 on 2. Not checked yet: whether the fork's
+  MoE cache and doorbell lose time the way Lapilli's bus rule did (an 18.8 MB expert takes 2.8 ms over PCIe 3.0 x8, the CPU
+  computes four in 0.7 ms).
 
-## #166 — Lapilli runs unsloth's DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (Q8_0 Engram table support), for a same-file race with #165 (FILED 2026-12-18 by the user's request; BRIEF WRITTEN, NOT STARTED)
+## #166 — Lapilli runs unsloth's DeepSeek-V4.1-Flash-1214 UD-Q4_K_XL (Q8_0 Engram table support), for a same-file race with #165 (FILED 2026-12-18 by the user's request; DONE 2026-12-20, local branch, not pushed)
 
 - 2026-12-18 FILED. Branch `q8-engram-1214` of the Lapilli repo on 10.5.6.2 (worktree
   `~/server/services/lapilli-v100-q8`, from main c9618b44; commit 27b235d5 = the brief
@@ -790,3 +797,13 @@ expert parallel (eplocal)**, **distributed fleet — layer split**, and
   - Real constraint: disk on 10.5.6.2 (888 GB NVMe; the fork's GGUF 507 GB + a ~507 GB pack do not fit together).
     User pick pending: add a disk, or swap files with the coordinator.
   - Unverified: the running image contains 07b81392; 1214 DSpark drafter (Markov rank 256); vision; RAM headroom.
+- 2026-12-19 Q8_0 Engram rows IMPLEMENTED on `q8-engram-1214` (local commit, not pushed): host tests, converter tests and the V100
+  parity test pass (GPU = CPU, error 0); the dry-run conversion takes the real file + mmproj + 1214 DSpark. NOT RUN on the model: the
+  pack needs 481 GiB, 103 free. User pick pending: A = engine reads the GGUF in place (plan first), B = new NVMe, C = swap files.
+  Build: 10.5.6.2 `~/bench166/build2.sh` (CUDA 12.8 container, build dir `~/bench166/build`).
+- 2026-12-19 - user picked A. Linked packs: a 17.3 GiB `.basalt` beside the shards; experts and Engram table are read from the GGUF.
+  15,360 experts in RAM byte-identical to the GGUF. Found: Lapilli took the Q8_0 compressor/indexer tensors for BF16 (KLD vs
+  stock 1.84, 0.0043 after the fix).
+- 2026-12-20 - `--numa-split auto` plus a fix of the bus rule (it sent one missed expert a layer over PCIe and waited): 1 V100 14.2
+  -> ~29 t/s, 2 V100s 17.3 -> ~34; 17k prompt 179 / 196 t/s; KLD 0.0043. Docs in the Lapilli branch: `docs/tasks/linked-gguf-pack.md`,
+  `docs/tasks/numa-split.md`. Not tested: vision, 3 cards, other models with the bus change.

@@ -1,7 +1,7 @@
 # #165 status - DeepSeek-V4.1-Flash-1214 in the fork
 
-State: 2026-12-19 08:05. Branch `165` (worktree `~/server/git-projects/llama.cpp-work/165`), one commit per step.
-Nothing is pushed or merged, no image is built or rolled, the launcher and `:latest` are untouched. Design:
+State: 2026-12-20. Branch `165` (worktree `~/server/git-projects/llama.cpp-work/165`), one commit per step.
+Pushed as a branch, not merged; no image is built or rolled, the launcher and `:latest` are untouched. Design:
 `deepseek41-1214-impl.md`; every gate table: the log section of `deepseek41-1214-plan.md`.
 
 User's standing instruction (2026-12-18/19): work through all the steps, take the decisions, list them here.
@@ -16,6 +16,8 @@ User's standing instruction (2026-12-18/19): work through all the steps, take th
 | **fork, 1 V100, DSpark** | **17.27** | 15.4-21.3 by prompt |
 | stock best, 2 V100s | 15.7-15.9 | |
 | **fork, 2 V100s, DSpark** | **18.15-18.28** | 16.0-21.9 by prompt |
+| **fork, 3 V100s, DSpark** | **19.15** | 3+3+2 expert layers on the cards, `-ub 2048`; 16.68 without the drafter |
+| Lapilli, same file, 1 / 2 V100s | ~29 / ~34 | 2026-12-20, TASKS #166: NOT beaten; 17k prompt 179 / 196 t/s |
 | Lapilli, 1 V100 (2-bit file) | 23-30 short chats | NOT beaten on short chats; 10.6-22 after long prompts |
 
 | prompt | before | now | stock |
@@ -62,7 +64,7 @@ Do not use the drafter with `-ub 8192` on one card (31.9 of 32 GB). Vision + dra
 
 ## For the user
 
-- Merge / push / image build / roll: your call, nothing done.
+- Merge / image build / roll: your call, nothing done.
 - CPU governor is `schedutil`; cores average ~2.6 of 3.35 GHz while decoding. Untested whether it costs speed (needs
   sudo): `sudo cpupower frequency-set -g performance`, back with `-g schedutil`.
 - Keep `kernel.numa_balancing=0` (/etc/sysctl.d/99-numa-balancing.conf): turning it on could move the placed pages.
@@ -70,7 +72,7 @@ Do not use the drafter with `-ub 8192` on one card (31.9 of 32 GB). Vision + dra
 
 ## Known gaps
 
-- Lapilli's short-chat speed is not reached. Per token: ~25 ms GPU + ~40 ms CPU memory reads, strictly in turns.
+- Lapilli's speed is not reached, also on the same file. Per token: ~25 ms GPU + ~40 ms CPU memory reads, strictly in turns.
 - `-np > 1` with DSpark: covered by synthetic tests only. `LLAMA_SPEC_TREE` must stay off for this model (not guarded).
 - The V4 (not 4.1) DSpark drafter applies the SwiGLU clamp in the wrong order (reviewer's finding, not checked or
   changed): could cost it acceptance.
