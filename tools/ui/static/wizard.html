@@ -336,7 +336,8 @@ async function loadData() {
         const det = {};
         if (h.gpus && h.gpus.length) det.gpus = h.gpus.map(g=>({
           name: g.name.replace(/^(NVIDIA|Tesla)\s+/,"").split("-")[0],
-          vram: Math.round(g.total_mib/1024) }));
+          vram: Math.round(g.total_mib/1024),
+          free: g.free_mib!==undefined ? Math.round(g.free_mib/1024*10)/10 : undefined }));
         if (h.ram_total_mib) det.ram = Math.round(h.ram_total_mib/1024);
         if (h.ram_avail_mib) det.ramFree = Math.round(h.ram_avail_mib/1024);
         if (h.discovered && h.discovered.length) {
@@ -687,7 +688,7 @@ function modesFor(m, ctx, kv) {
   if (fitQ("gpu1")) push({ id:"gpu1", name:"Single GPU",
     speed:s2=>meas("gpu1",s2)||"~"+Math.round(1100/m.size*(m.quant.startsWith("Q8")?0.7:1)), est:s2=>!meas("gpu1",s2),
     why:`${m.size} GiB on one ${HW.gpus[0].name} ${HW.gpus[0].vram} GiB.${kvNote("gpu1")}`,
-    flags:`-ngl 99 -c {CTX} -fa on --load-mode none` });
+    flags:`-ngl 99 -c {CTX} -fa on --load-mode none\nCUDA_DEVICE_ORDER=PCI_BUS_ID  CUDA_VISIBLE_DEVICES={GPU1}` });
   else out.blocked.push({ name:"Single GPU", why:`${m.size} GiB + ~${kvMin.toFixed(0)} GiB KV (q4_0) exceeds one ${HW.gpus[0].vram} GiB GPU at ${fmtCtx(ctx)}.` });
 
   // multi-GPU tensor split: valid whenever it fits pooled VRAM, even if one GPU would do -
@@ -902,6 +903,18 @@ function advOptions(m, md, specId) {
 const GATE_BY_NAME = {}; GATES.forEach(g=>GATE_BY_NAME[g.name]=g);
 const CLS_TAG = { serve:["serve","t-ok"], tune:["tune","t-idle"], diag:["diag","t-warn"], danger:["danger","t-bad"], worker:["worker","t-idle"] };
 
+// "Single GPU" pins the serve to ONE card: without it llama.cpp layer-splits
+// over every visible GPU. Index = nvidia-smi order (= /wizard/hw order), so the
+// child also gets CUDA_DEVICE_ORDER=PCI_BUS_ID to make CUDA count the same way.
+// Default: the GPU with the most free memory at detection time.
+function gpu1Pick(){
+  const g = HW.gpus || [];
+  if (S.gpu1 !== null && S.gpu1 < g.length) return S.gpu1;
+  let best = 0;
+  g.forEach((x,i)=>{ const f=x.free!==undefined?x.free:x.vram, b=g[best].free!==undefined?g[best].free:g[best].vram; if (f>b) best=i; });
+  return best;
+}
+
 // overlay the user's gate edits onto the resolved template: removals drop the
 // template's env tokens, edits/additions re-emit at the end (env has no
 // argv-style last-wins - the child sees exactly one value per variable)
@@ -1069,7 +1082,7 @@ function flagsHTML(tmpl){
 }
 
 // ---------- state + render ----------
-const S = { step:1, q:"", model:null, mode:null, spec:"none", ctx:8192, kv:"f16", np:1, reasonBudget:"", reasonWarnAt:"", reasonWarnMsg:"", ssdGpu:false, fleetW:"record", fleetSel:null, fleetPct:{}, fleetCpu:null, specParams:{}, adv:{cachereuse:true}, advVal:{}, gateOn:{}, gateOff:{}, gateQ:"", flagSet:{}, flagQ:"", flagCut:{}, epOwners:null, epPct:{}, epPlace:"", plcQ:"", _plc:null, mmproj:"", dirs:[], mounts:[], dirsReport:null, showDirs:false, launched:0 };
+const S = { step:1, q:"", model:null, mode:null, spec:"none", ctx:8192, kv:"f16", np:1, reasonBudget:"", reasonWarnAt:"", reasonWarnMsg:"", ssdGpu:false, gpu1:null, fleetW:"record", fleetSel:null, fleetPct:{}, fleetCpu:null, specParams:{}, adv:{cachereuse:true}, advVal:{}, gateOn:{}, gateOff:{}, gateQ:"", flagSet:{}, flagQ:"", flagCut:{}, epOwners:null, epPct:{}, epPlace:"", plcQ:"", _plc:null, mmproj:"", dirs:[], mounts:[], dirsReport:null, showDirs:false, launched:0 };
 const KVQ = { f16:{mult:1, note:"exact"}, q8_0:{mult:0.53, note:"~half the KV bytes; Hadamard-rotated quant auto-enables"},
               q4_0:{mult:0.28, note:"quarter-size KV for long contexts; rotated quant auto-enables — check quality on your workload"} };
 const $ = id => document.getElementById(id);
@@ -1347,6 +1360,12 @@ function render() {
             return `<div class="memnote"><span>selected ${selWorkers().length}/${fleetList().length} workers · ${cap} GiB usable (incl. ${totalVram} GiB VRAM) vs weights ${m.size} GiB + KV ~${kvGB.toFixed(0)} GiB @ ${fmtCtx(S.ctx)}</span></div>`+
               (iss?`<div style="margin-top:4px"><span class="tag ${(iss.kind==="ctx"||iss.soft)?"t-warn":"t-bad"}">${iss.msg}</span></div>`:"");})()}
         </div>`:""}
+        ${md.id==="gpu1"&&HW.gpus.length>1?`<div class="spec"><div class="lbl">Which GPU</div>
+          <label><select data-gpu1="1" ${sel?"":"disabled"} style="font:inherit;font-family:var(--mono);font-size:12px;color:var(--fg);background:var(--card);border:1px solid var(--border);border-radius:6px;padding:3px 6px">
+            ${HW.gpus.map((g,i)=>`<option value="${i}"${gpu1Pick()===i?" selected":""}>GPU${i} · ${g.name} · ${g.free!==undefined?g.free+" GiB free of "+g.vram:g.vram+" GiB"}</option>`).join("")}</select>
+          <span class="estg">· the model runs on this card only (CUDA_VISIBLE_DEVICES); default = most free memory</span></label>
+          ${(()=>{const g=HW.gpus[gpu1Pick()]; return g&&g.free!==undefined&&m.size>g.free?`<div style="margin-top:4px"><span class="tag t-warn">GPU${gpu1Pick()} has ${g.free} GiB free - less than the ${m.size} GiB weights; another program is using it</span></div>`:"";})()}
+        </div>`:""}
         ${md.ssdGpuOpt?`<div class="spec"><div class="lbl">Expert landing</div>
           <label><input type="checkbox" data-ssdgpu="1" ${sel&&S.ssdGpu?"checked":""} ${sel?"":"disabled"}>
           GPU landing cache <span class="estg">· hot experts land in VRAM slots (single-GPU only - inert under -sm)</span></label>
@@ -1366,7 +1385,7 @@ function render() {
                    style="width:${p.text?140:64}px;${cst}">`}
                    ${p.note?`<span class="estg">· ${p.note}</span>`:""}</label>`;}).join(""):""}`).join("")}
         </div>`:""}
-        <details><summary>flags &amp; gates</summary><div class="flags">${md.flags.replace("{CTX}",S.ctx).replace("{TS}",tsForFleet(md)).replace("{RPC}",selEndpoints().join(",")||"127.0.0.1:50053").replace("{DEVS}",devsForFleet(md))}${sel&&S.spec!=="none"?"\n"+specFlags(opts.find(o=>o.id===S.spec)):""}${sel?epPlaceEnv(md):""}</div></details>
+        <details><summary>flags &amp; gates</summary><div class="flags">${md.flags.replace("{CTX}",S.ctx).replace("{GPU1}",gpu1Pick()).replace("{TS}",tsForFleet(md)).replace("{RPC}",selEndpoints().join(",")||"127.0.0.1:50053").replace("{DEVS}",devsForFleet(md))}${sel&&S.spec!=="none"?"\n"+specFlags(opts.find(o=>o.id===S.spec)):""}${sel?epPlaceEnv(md):""}</div></details>
       </div>`;}).join("") +
       `<div class="actions"><button class="btn" id="next2">Continue</button></div>` +
       `<details class="blocked-list"><summary>${blocked.length} modes not offered for this model</summary>
@@ -1390,6 +1409,7 @@ function render() {
     });
     v.querySelectorAll("[data-pctx]").forEach(b=>b.onclick=()=>{ S.ctx=+b.dataset.pctx; render(); });
     v.querySelectorAll("[data-ssdgpu]").forEach(cb=>cb.onchange=e=>{ S.ssdGpu=e.target.checked; render(); });
+    v.querySelectorAll("[data-gpu1]").forEach(sl=>{ sl.onclick=e=>e.stopPropagation(); sl.onchange=e=>{ S.gpu1=+e.target.value; render(); }; });
     v.querySelectorAll("[name^=fw-]").forEach(r=>r.onchange=e=>{ S.fleetW=e.target.value; render(); });
     // #126: local CPU fleet member toggle (both fleet modes)
     v.querySelectorAll("[data-fcpu]").forEach(cb=>cb.onchange=e=>{ S.fleetCpu=e.target.checked; render(); });
@@ -1513,6 +1533,7 @@ function render() {
       .filter(it=>it.input ? (S.advVal[it.id]||"").trim() : S.adv[it.id])
       .map(it=>it.input ? "\n"+it.name+" "+(S.advVal[it.id]||"").trim() : "\n"+it.flags).join("");
     const tmplBase = md.flags.replace("{CTX}", S.ctx)
+                         .replace("{GPU1}", gpu1Pick())
                          .replace("{TS}", tsForFleet(md))
                          .replace("{RPC}", selEndpoints().join(",")||"127.0.0.1:50053")
                          .replace("{DEVS}", devsForFleet(md))
